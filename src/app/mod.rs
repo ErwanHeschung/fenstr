@@ -1,8 +1,10 @@
 //! Root view: client-side title bar, sidebar (≥ 2 terminals) and the active terminal.
 
 mod background;
+mod notify;
 mod state;
 
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +27,8 @@ use crate::config::watch::ConfigWatcher;
 use crate::shell::integration::{self, Integration};
 use crate::sidebar::{self, SidebarEntry};
 use crate::status::osc::ShellEvent;
+use crate::status::socket::{HookMessage, SocketServer};
+use crate::status::{self, Signal, Status};
 use crate::terminal::pty::ShellCommand;
 use crate::terminal::session::{GridSize, SessionError, SessionOptions, TerminalSession};
 use crate::terminal::view::{TerminalView, TerminalViewEvent};
@@ -37,15 +41,39 @@ const RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 /// Problems listed in the notification (all of them go to the log).
 const MAX_WARNINGS_SHOWN: usize = 3;
 
+/// Identifies a terminal to Claude Code hooks (`FENSTR_SESSION_ID`).
+pub fn new_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// The hook socket and its incoming messages.
+pub struct HookSocket {
+    pub server: SocketServer,
+    pub messages: async_channel::Receiver<HookMessage>,
+}
+
 /// Starts a shell with the configured options. Its real size is set on first paint.
 pub fn spawn_session(
     config: &Config,
     integration: Option<&Integration>,
+    session_id: &str,
+    socket: Option<&Path>,
 ) -> Result<TerminalSession, SessionError> {
     let shell = ShellCommand::user_shell(config.shell.as_deref());
-    let (command, env) = integration::prepare(integration, shell, &config.prompt, |k| {
+    let (command, mut env) = integration::prepare(integration, shell, &config.prompt, |k| {
         std::env::var(k).ok()
     });
+    env.push(("FENSTR_SESSION_ID".to_owned(), session_id.to_owned()));
+    if let Some(socket) = socket {
+        env.push((
+            "FENSTR_SOCKET".to_owned(),
+            socket.to_string_lossy().into_owned(),
+        ));
+        // For the hook script: the binary that runs this window.
+        if let Ok(exe) = std::env::current_exe() {
+            env.push(("FENSTR_BIN".to_owned(), exe.to_string_lossy().into_owned()));
+        }
+    }
     tracing::debug!(program = %command.program, args = ?command.args, "starting shell");
     TerminalSession::spawn(SessionOptions {
         command,
@@ -105,7 +133,43 @@ fn log_shell_event(terminal: usize, event: &ShellEvent) {
 struct Entry {
     view: Entity<TerminalView>,
     title: SharedString,
+    /// `FENSTR_SESSION_ID` of its shell.
+    session_id: String,
+    status: Status,
+    /// Claude Code session running in it, from `SessionStart` until `SessionEnd`.
+    #[allow(dead_code)] // read by session restore (M8)
+    claude_session_id: Option<String>,
     _subscription: Subscription,
+}
+
+/// What a Claude Code hook event means for the status, with a message for a
+/// notification.
+fn hook_signal(msg: &HookMessage) -> Option<(Signal, Option<String>)> {
+    let needs_input = |text: &str| {
+        Some((
+            Signal::NeedsInput,
+            Some(msg.message.clone().unwrap_or_else(|| text.to_owned())),
+        ))
+    };
+    match msg.event.as_str() {
+        "SessionStart" => Some((Signal::Ready, None)),
+        "UserPromptSubmit" => Some((Signal::Started, None)),
+        "PostToolUse" => Some((Signal::Resumed, None)),
+        "PermissionRequest" => needs_input("Claude needs your permission"),
+        "Notification" => match msg.notification_type.as_deref() {
+            Some(
+                "permission_prompt"
+                | "elicitation_dialog"
+                | "elicitation_url_dialog"
+                | "agent_needs_input",
+            ) => needs_input("Claude is waiting for you"),
+            // idle_prompt and others: nothing new to show.
+            _ => None,
+        },
+        "StopFailure" => needs_input("Claude stopped because of an error"),
+        "Stop" | "Interrupt" => Some((Signal::Finished { exit_code: None }, None)),
+        _ => None,
+    }
 }
 
 pub struct FenstrApp {
@@ -126,6 +190,10 @@ pub struct FenstrApp {
     /// Which file (and version of it) `image` is, or is being loaded from.
     image_stamp: Option<background::ImageStamp>,
     _image_task: Option<Task<()>>,
+    /// Kept alive while the window is open; removes the socket file when dropped.
+    socket: Option<SocketServer>,
+    _hook_task: Option<Task<()>>,
+    _activation: Subscription,
     _reload_task: Task<()>,
 }
 
@@ -135,7 +203,8 @@ impl FenstrApp {
         loaded: Loaded,
         paths: Option<ConfigPaths>,
         integration: Option<Integration>,
-        first: TerminalSession,
+        socket: Option<HookSocket>,
+        first: (TerminalSession, String),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -152,7 +221,32 @@ impl FenstrApp {
             .unwrap_or(APP_NAME)
             .to_owned()
             .into();
-        let first = Self::make_entry(&config, first, default_title.clone(), window, cx);
+        let (first, first_id) = first;
+        let first = Self::make_entry(&config, first, first_id, default_title.clone(), window, cx);
+
+        let (socket, hook_task) = match socket {
+            Some(HookSocket { server, messages }) => {
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(msg) = messages.recv().await {
+                        if this
+                            .update_in(cx, |this, window, cx| this.on_hook(&msg, window, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                (Some(server), Some(task))
+            }
+            None => (None, None),
+        };
+        // Coming back to the window counts as looking at the terminal on screen.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                let index = this.terminals.active_index();
+                this.apply_signal(index, Signal::Viewed, None, false, window, cx);
+            }
+        });
 
         // Capacity 1: further changes while a reload is pending are merged into it.
         let (reload_tx, reload_rx) = async_channel::bounded::<()>(1);
@@ -179,6 +273,9 @@ impl FenstrApp {
             image: None,
             image_stamp: None,
             _image_task: None,
+            socket,
+            _hook_task: hook_task,
+            _activation: activation,
             _reload_task: reload_task,
         };
         this.watch(&files);
@@ -382,6 +479,7 @@ impl FenstrApp {
     fn make_entry(
         config: &Config,
         session: TerminalSession,
+        session_id: String,
         title: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -391,16 +489,118 @@ impl FenstrApp {
         Entry {
             view,
             title,
+            session_id,
+            status: Status::Idle,
+            claude_session_id: None,
             _subscription: subscription,
         }
     }
 
+    /// The terminal is shown, in a window that has focus.
+    fn on_screen(&self, index: usize, window: &Window) -> bool {
+        index == self.terminals.active_index() && window.is_window_active()
+    }
+
+    /// Theme color for a status (badges, borders).
+    fn status_color(&self, status: Status) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+        let palette = &self.config.palette;
+        Some(match status {
+            Status::Idle => return None,
+            Status::Processing => palette.color(4),
+            Status::Awaiting => palette.color(3),
+            Status::Error(_) => palette.color(1),
+            Status::Done => palette.color(2),
+        })
+    }
+
+    /// Updates a terminal's status. `explicit`: a program asked for a notification
+    /// (OSC 9/99), shown even if the status was already Awaiting.
+    fn apply_signal(
+        &mut self,
+        index: usize,
+        signal: Signal,
+        detail: Option<String>,
+        explicit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on_screen = self.on_screen(index, window);
+        let notify_desktop = self.config.notify_desktop;
+        let Some(entry) = self.terminals.get_mut(index) else {
+            return;
+        };
+        let old = entry.status;
+        let new = status::reduce(old, signal, on_screen);
+        entry.status = new;
+        let changed = new != old;
+        if changed {
+            tracing::debug!(terminal = index, ?old, ?new, ?signal, "status");
+        }
+        if notify_desktop && !on_screen && new.needs_attention() && (changed || explicit) {
+            let body = detail.unwrap_or_else(|| match new {
+                Status::Error(code) => format!("Command failed (exit code {code})"),
+                _ => "Waiting for you".to_owned(),
+            });
+            notify::send(&entry.title, &body);
+        }
+        if changed {
+            self.sync_attention(cx);
+            cx.notify();
+        }
+    }
+
+    /// The visible terminal's border shows a status that needs attention.
+    fn sync_attention(&self, cx: &mut Context<Self>) {
+        let active = self.terminals.active_index();
+        for (i, entry) in self.terminals.iter().enumerate() {
+            let color = (i == active && entry.status.needs_attention())
+                .then(|| self.status_color(entry.status))
+                .flatten();
+            entry
+                .view
+                .update(cx, |view, cx| view.set_attention(color, cx));
+        }
+    }
+
+    fn on_hook(&mut self, msg: &HookMessage, window: &mut Window, cx: &mut Context<Self>) {
+        // Only terminals of this window; anything else is ignored.
+        let Some(index) = self.terminals.position(|e| e.session_id == msg.session) else {
+            tracing::debug!(
+                session = msg.session,
+                "hook message for an unknown terminal"
+            );
+            return;
+        };
+        tracing::debug!(
+            terminal = index,
+            event = msg.event,
+            claude_session = ?msg.claude_session_id,
+            notification_type = ?msg.notification_type,
+            "claude hook"
+        );
+        if let Some(entry) = self.terminals.get_mut(index) {
+            match msg.event.as_str() {
+                "SessionEnd" => entry.claude_session_id = None,
+                _ if msg.claude_session_id.is_some() => {
+                    entry.claude_session_id.clone_from(&msg.claude_session_id);
+                }
+                _ => {}
+            }
+        }
+        if let Some((signal, detail)) = hook_signal(msg) {
+            self.apply_signal(index, signal, detail, false, window, cx);
+        }
+    }
+
     fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match spawn_session(&self.config, self.integration.as_ref()) {
+        let session_id = new_session_id();
+        let socket = self.socket.as_ref().map(SocketServer::path);
+        match spawn_session(&self.config, self.integration.as_ref(), &session_id, socket) {
             Ok(session) => {
                 let entry = Self::make_entry(
                     &self.config,
                     session,
+                    session_id,
                     self.default_title.clone(),
                     window,
                     cx,
@@ -440,9 +640,12 @@ impl FenstrApp {
         }
     }
 
-    fn after_switch(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn after_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_active(window, cx);
         self.sync_window_title(window);
+        let index = self.terminals.active_index();
+        self.apply_signal(index, Signal::Viewed, None, false, window, cx);
+        self.sync_attention(cx);
         cx.notify();
     }
 
@@ -485,8 +688,23 @@ impl FenstrApp {
                 }
                 cx.notify();
             }
-            // Recorded for now; the status badges (M6) and restore (M8) use them.
-            TerminalViewEvent::Shell(event) => log_shell_event(index, event),
+            TerminalViewEvent::Shell(event) => {
+                log_shell_event(index, event);
+                if let Some(signal) = status::shell_signal(event) {
+                    let (detail, explicit) = match event {
+                        ShellEvent::Notification { title, body } => {
+                            let text = match (title, body.is_empty()) {
+                                (Some(t), true) => t.clone(),
+                                (Some(t), false) => format!("{t}: {body}"),
+                                (None, _) => body.clone(),
+                            };
+                            (Some(text), true)
+                        }
+                        _ => (None, false),
+                    };
+                    self.apply_signal(index, signal, detail, explicit, window, cx);
+                }
+            }
             TerminalViewEvent::Exited => self.close_terminal(index, window, cx),
         }
     }
@@ -508,6 +726,16 @@ impl Render for FenstrApp {
                 .map(|(i, e)| SidebarEntry {
                     title: e.title.clone(),
                     active: i == active,
+                    status: e.status,
+                    color: self.status_color(e.status).map(|c| {
+                        gpui::Rgba {
+                            r: f32::from(c.r) / 255.0,
+                            g: f32::from(c.g) / 255.0,
+                            b: f32::from(c.b) / 255.0,
+                            a: 1.0,
+                        }
+                        .into()
+                    }),
                 })
                 .collect();
             sidebar::render(entries, px(self.config.sidebar_width), cx)

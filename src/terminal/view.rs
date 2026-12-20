@@ -146,6 +146,8 @@ pub struct TerminalView {
     focus_handle: FocusHandle,
     look: Look,
     image: Option<Arc<RenderImage>>,
+    /// Border color while the terminal's status needs attention (waiting, failed).
+    attention: Option<Rgb>,
     cursor: Rc<RefCell<CursorAnimator>>,
     scroll_anim: Rc<Cell<ScrollAnim>>,
     _activation: Option<Subscription>,
@@ -193,6 +195,7 @@ impl TerminalView {
             focus_handle: cx.focus_handle(),
             look: Look::from_config(config),
             image: None,
+            attention: None,
             cursor: Rc::default(),
             scroll_anim: Rc::default(),
             _activation: None,
@@ -223,6 +226,13 @@ impl TerminalView {
     ) {
         self.image = image;
         cx.notify();
+    }
+
+    pub fn set_attention(&mut self, color: Option<Rgb>, cx: &mut Context<Self>) {
+        if self.attention != color {
+            self.attention = color;
+            cx.notify();
+        }
     }
 
     fn stop_scroll_animation(&self) {
@@ -623,10 +633,10 @@ impl Render for TerminalView {
         } else {
             px(0.0)
         };
-        let border_color = hsla(if active {
-            look.border.active
-        } else {
-            look.border.inactive
+        let border_color = hsla(match self.attention {
+            Some(color) => color,
+            None if active => look.border.active,
+            None => look.border.inactive,
         });
 
         let image_layer = self.image.clone().map(|image| {

@@ -1,16 +1,41 @@
-//! Sidebar listing the terminals. Shown with ≥ 2 terminals. Live thumbnails replace the
-//! plain entries in M7, status badges come in M6.
+//! Sidebar listing the terminals, with a status badge each. Shown with ≥ 2 terminals.
+//! Live thumbnails replace the plain entries in M7.
 
 use gpui::prelude::*;
-use gpui::{Context, Pixels, SharedString, div};
+use gpui::{AnyElement, Context, Hsla, Pixels, SharedString, div};
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, IconName, Sizable};
 
 use crate::app::FenstrApp;
+use crate::config::model::BUNDLED_FONT_FAMILY;
+use crate::status::Status;
 
 pub struct SidebarEntry {
     pub title: SharedString,
     pub active: bool,
+    pub status: Status,
+    /// Color of the status (badge, and border when it needs attention).
+    pub color: Option<Hsla>,
+}
+
+fn badge(status: Status, color: Hsla) -> Option<AnyElement> {
+    let glyph = |text: String| {
+        div()
+            .font_family(BUNDLED_FONT_FAMILY)
+            .text_xs()
+            .text_color(color)
+            .whitespace_nowrap()
+            .child(text)
+            .into_any_element()
+    };
+    Some(match status {
+        Status::Idle => return None,
+        Status::Processing => Spinner::new().color(color).xsmall().into_any_element(),
+        Status::Awaiting => glyph("\u{f0f3}".into()), // bell
+        Status::Error(code) => glyph(format!("\u{2718} {code}")),
+        Status::Done => glyph("\u{2714}".into()),
+    })
 }
 
 pub fn render(
@@ -29,6 +54,10 @@ pub fn render(
     );
 
     let items = entries.into_iter().enumerate().map(|(i, entry)| {
+        let attention = (!entry.active && entry.status.needs_attention())
+            .then_some(entry.color)
+            .flatten();
+        let badge = entry.color.and_then(|c| badge(entry.status, c));
         div()
             .id(("terminal-entry", i))
             .flex()
@@ -38,6 +67,8 @@ pub fn render(
             .pr_1()
             .py_1()
             .rounded_md()
+            .border_1()
+            .border_color(attention.unwrap_or(gpui::transparent_black()))
             .cursor_pointer()
             .text_color(fg)
             .when(entry.active, |d| d.bg(accent).text_color(accent_fg))
@@ -59,6 +90,7 @@ pub fn render(
                     .whitespace_nowrap()
                     .child(entry.title),
             )
+            .children(badge)
             .child(
                 Button::new(("close-terminal", i))
                     .icon(IconName::Close)

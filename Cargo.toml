@@ -15,6 +15,9 @@ gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 notify = "9"
 portable-pty = "0.9"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 thiserror = "2.0.21"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["v4"] }

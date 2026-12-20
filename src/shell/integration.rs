@@ -4,8 +4,10 @@
 //! (OSC 6973), and start starship.
 
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::status::hooks;
 use crate::terminal::pty::ShellCommand;
 
 /// Files written to the integration directory, relative to it.
@@ -22,6 +24,7 @@ const FILES: &[(&str, &str)] = &[
     ("zsh/.zshrc", include_str!("../../assets/shell/zsh/.zshrc")),
     (FISH_INIT, include_str!("../../assets/shell/fenstr.fish")),
     (STARSHIP_TOML, include_str!("../../assets/starship.toml")),
+    (hooks::HOOK_SCRIPT, hooks::SCRIPT),
 ];
 const BASH_RC: &str = "bashrc";
 const ZSH_DIR: &str = "zsh";
@@ -71,6 +74,13 @@ pub struct Integration {
     dir: PathBuf,
 }
 
+impl Integration {
+    /// The Claude Code hook script.
+    pub fn hook_script(&self) -> PathBuf {
+        self.dir.join(hooks::HOOK_SCRIPT)
+    }
+}
+
 /// `$XDG_DATA_HOME/fenstr`.
 pub fn default_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|d| d.data_dir().join("fenstr"))
@@ -81,7 +91,11 @@ pub fn default_dir() -> Option<PathBuf> {
 pub fn install(dir: &Path) -> io::Result<Integration> {
     for (name, content) in FILES {
         let path = dir.join(name);
-        if std::fs::read(&path).is_ok_and(|old| old == content.as_bytes()) {
+        // Scripts Claude Code runs directly must be executable.
+        let mode = if name.ends_with(".sh") { 0o755 } else { 0o644 };
+        let up_to_date = std::fs::read(&path).is_ok_and(|old| old == content.as_bytes())
+            && std::fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o777 == mode);
+        if up_to_date {
             continue;
         }
         if let Some(parent) = path.parent() {
@@ -89,6 +103,7 @@ pub fn install(dir: &Path) -> io::Result<Integration> {
         }
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         std::fs::write(&tmp, content)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
         std::fs::rename(&tmp, &path)?;
     }
     Ok(Integration {
@@ -276,6 +291,8 @@ mod tests {
         install(&dir).unwrap();
         let rc = dir.join("zsh/.zshrc");
         assert!(rc.is_file() && dir.join("starship.toml").is_file());
+        let hook = std::fs::metadata(dir.join(hooks::HOOK_SCRIPT)).unwrap();
+        assert_eq!(hook.permissions().mode() & 0o777, 0o755);
         let before = std::fs::metadata(&rc).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         install(&dir).unwrap();

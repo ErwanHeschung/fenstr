@@ -33,6 +33,9 @@ Commands:
   config init   Write the commented default configuration to
                 $XDG_CONFIG_HOME/fenstr/fenstr.conf (never overwrites)
   config path   Print the configuration file path
+  hooks install Add Fenstr's hooks to Claude Code's settings.json (backed up
+                first; other hooks are kept), for status badges
+  hook          Run by those hooks inside Fenstr terminals (reads stdin)
 
 Environment:
   FENSTR_LOG    Log filter, e.g. debug or fenstr=debug,warn";
@@ -86,8 +89,15 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
             .ok(),
         None => None,
     };
-    let session =
-        app::spawn_session(&loaded.config, integration.as_ref()).context("starting the shell")?;
+    let socket = start_hook_socket();
+    let first_id = app::new_session_id();
+    let session = app::spawn_session(
+        &loaded.config,
+        integration.as_ref(),
+        &first_id,
+        socket.as_ref().map(|s| s.server.path()),
+    )
+    .context("starting the shell")?;
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -101,7 +111,17 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
         ..TitleBar::window_options()
     };
     let window = cx.open_window(options, move |window, cx| {
-        let app = cx.new(|cx| FenstrApp::new(loaded, paths, integration, session, window, cx));
+        let app = cx.new(|cx| {
+            FenstrApp::new(
+                loaded,
+                paths,
+                integration,
+                socket,
+                (session, first_id),
+                window,
+                cx,
+            )
+        });
         cx.new(|cx| Root::new(app, window, cx))
     });
     cx.spawn(async move |cx| {
@@ -112,6 +132,22 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
     })
     .detach();
     Ok(())
+}
+
+/// Socket for Claude Code hooks; without it Fenstr still works, minus Claude badges.
+fn start_hook_socket() -> Option<app::HookSocket> {
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) else {
+        tracing::warn!("XDG_RUNTIME_DIR is not set: Claude Code status disabled");
+        return None;
+    };
+    let (tx, messages) = async_channel::unbounded();
+    match status::socket::SocketServer::start(std::path::Path::new(&dir), tx) {
+        Ok(server) => Some(app::HookSocket { server, messages }),
+        Err(e) => {
+            tracing::warn!("cannot open the hook socket: {e}; Claude Code status disabled");
+            None
+        }
+    }
 }
 
 fn run_app() {
@@ -161,6 +197,52 @@ fn config_command(command: ConfigCommand) -> ExitCode {
     }
 }
 
+fn hooks_install() -> ExitCode {
+    let (Some(dir), Some(settings)) = (
+        shell::integration::default_dir(),
+        status::hooks::settings_path(),
+    ) else {
+        eprintln!("fenstr: cannot determine the home directory");
+        return ExitCode::FAILURE;
+    };
+    let integration = match shell::integration::install(&dir) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("fenstr: cannot write {}: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    match status::hooks::install(&settings, &integration.hook_script()) {
+        Ok(report) if report.added.is_empty() => {
+            println!(
+                "Fenstr's hooks are already in {}",
+                report.settings.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(report) => {
+            if let Some(backup) = &report.backup {
+                println!(
+                    "Backed up {} to {}",
+                    report.settings.display(),
+                    backup.display()
+                );
+            }
+            println!(
+                "Added Fenstr's hook to {} for: {}",
+                report.settings.display(),
+                report.added.join(", ")
+            );
+            println!("Restart running Claude Code sessions to use it.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("fenstr: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     init_tracing();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -172,6 +254,11 @@ fn main() -> ExitCode {
         }
         ["config", "init"] => config_command(ConfigCommand::Init),
         ["config", "path"] => config_command(ConfigCommand::Path),
+        ["hooks", "install"] => hooks_install(),
+        ["hook"] => {
+            status::hooks::run_hook();
+            ExitCode::SUCCESS
+        }
         ["-h" | "--help" | "help"] => {
             println!("{USAGE}");
             ExitCode::SUCCESS

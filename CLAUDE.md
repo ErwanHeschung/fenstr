@@ -122,17 +122,23 @@ enum Status { Idle, Processing, Awaiting, Error(i32), Done }
 ```
 
 Sources, in priority order:
-1. **Claude Code hooks** → Unix socket at `$XDG_RUNTIME_DIR/fenstr.sock`.
-   Each PTY gets `FENSTR_SESSION_ID=<uuid>` and `FENSTR_SOCKET=<path>` in its env.
-   Hook script sends JSON lines: `{"session":"…","event":"…","claude_session_id":"…","cwd":"…"}`.
+1. **Claude Code hooks** → Unix socket at `$XDG_RUNTIME_DIR/fenstr-<pid>.sock` (one per
+   Fenstr process, so several windows coexist; stale sockets of dead pids are removed).
+   Each PTY gets `FENSTR_SESSION_ID=<uuid>`, `FENSTR_SOCKET=<path>` and `FENSTR_BIN` (the
+   running binary) in its env. Claude runs `$XDG_DATA_HOME/fenstr/claude-hook.sh`, which does
+   nothing outside Fenstr and otherwise runs `fenstr hook`: it reads Claude's stdin JSON and
+   sends one line `{"session","event","claude_session_id","cwd","notification_type","message"}`.
+   The hook never prints (stdout of `UserPromptSubmit`/`SessionStart` hooks becomes Claude
+   context) and always exits 0. Event names checked against code.claude.com/docs/en/hooks:
+   - `SessionStart` → Idle (`claude` itself ran as a command, 133;C made it Processing) and
+     store `claude_session_id` for restore (fires on resume and `/clear` too)
    - `UserPromptSubmit` → Processing
-   - `Notification` → Awaiting
-   - `Stop` → `Done` if the terminal is not the one on screen, `Idle` if it is
-   - `SessionStart` → store `claude_session_id` for restore (fires on resume and `/clear` too)
+   - `PermissionRequest`, `Notification` with `notification_type` `permission_prompt`,
+     `elicitation_dialog`, `elicitation_url_dialog`, `agent_needs_input`, and `StopFailure`
+     → Awaiting (`idle_prompt` is ignored: nothing new to show)
+   - `PostToolUse` → back to Processing if Awaiting (the permission was answered)
+   - `Stop`, `Interrupt` → `Done` if the terminal is not the one on screen, `Idle` if it is
    - `SessionEnd` → clear `claude_session_id`
-   - Hook script reads Claude's stdin JSON (`session_id`, `cwd`, `hook_event_name`, …) and adds
-     `FENSTR_SESSION_ID`. Re-check event names against current Claude Code docs at M6
-     (consider `PermissionRequest` → Awaiting).
 2. **OSC 133** (emitted by our injected rc files): command start / end + exit code.
    Non-zero exit → `Error(code)`.
 3. **OSC 9 / OSC 99** desktop notifications → Awaiting badge.
@@ -143,8 +149,10 @@ Reducer rules: `Done` becomes `Idle` when the user switches to that terminal. OS
 code 0 follows the same rule as `Stop` (Done if not on screen, else Idle). `Error` stays until
 the next command starts (OSC 133;C or `UserPromptSubmit`).
 
-Badges show on the thumbnail; unfocused terminals with a new Awaiting/Error status also get
-a colored border and optionally a desktop notification.
+"On screen" = the active terminal in a focused window. Badges show on the sidebar entry
+(spinner / bell / ✘ code / ✔). Awaiting/Error tint the entry's border (and the terminal's
+own border when it is the visible one). When it happens off screen, a desktop notification
+is sent via `notify-send` (`notify_desktop`, default yes).
 
 Ship the hook script + a `fenstr hooks install` subcommand that merges the hook entries
 into `~/.claude/settings.json` (merge, never overwrite existing hooks; back up first).

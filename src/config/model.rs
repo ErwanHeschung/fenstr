@@ -21,7 +21,6 @@ const NOT_YET_IMPLEMENTED: &[&str] = &[
     "restore_on_startup",
     "restore_auto",
     "thumbnail_fps",
-    "notify_desktop",
 ];
 
 /// kitty-only keys that appear in kitty theme files; silently ignored so themes load
@@ -129,6 +128,8 @@ pub struct Config {
     pub shell: Option<String>,
     pub copy_on_select: bool,
     pub prompt: PromptOptions,
+    /// Desktop notification when a terminal you aren't looking at needs you.
+    pub notify_desktop: bool,
     pub sidebar_width: f32,
     pub keymap: Keymap,
 }
@@ -168,6 +169,7 @@ impl Default for Config {
                 use_starship: true,
                 starship_config: StarshipConfig::Builtin,
             },
+            notify_desktop: true,
             sidebar_width: 220.0,
             keymap: Keymap::default(),
         }
@@ -350,6 +352,7 @@ impl Config {
                 }
             }
             "use_starship" => self.prompt.use_starship = parse_bool(value)?,
+            "notify_desktop" => self.notify_desktop = parse_bool(value)?,
             // The loader has already made a path absolute.
             "starship_config" => {
                 self.prompt.starship_config = match value {
