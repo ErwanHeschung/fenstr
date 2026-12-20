@@ -60,7 +60,8 @@ const STRIPPED_ENV: &[&str] = &[
 /// A running child process attached to a PTY master.
 pub struct Pty {
     master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    /// Always `Some` until dropped.
+    child: Option<Box<dyn Child + Send + Sync>>,
 }
 
 /// Result of [`Pty::spawn`]: the PTY plus its I/O ends.
@@ -123,7 +124,7 @@ impl Pty {
         Ok(SpawnedPty {
             pty: Self {
                 master: pair.master,
-                child,
+                child: Some(child),
             },
             reader,
             writer,
@@ -144,10 +145,24 @@ impl Pty {
 }
 
 impl Drop for Pty {
+    /// Hangs up the child: SIGHUP, then SIGKILL after a grace period. portable-pty sleeps
+    /// during that grace period, so it runs off the (UI) thread that drops the PTY.
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let reaper = std::thread::Builder::new()
+            .name("fenstr-pty-reaper".into())
+            .spawn(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        if let Err(e) = reaper {
+            // Closing the master (right after this) still sends SIGHUP to the shell.
+            tracing::warn!("could not start reaper thread: {e}");
         }
     }
 }

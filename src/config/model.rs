@@ -15,6 +15,7 @@ pub struct Config {
     /// `None` = user's `$SHELL`, fallback `/bin/bash`.
     pub shell: Option<String>,
     pub palette: Palette,
+    pub sidebar_width: f32,
 }
 
 impl Default for Config {
@@ -26,6 +27,7 @@ impl Default for Config {
             scrollback_lines: 10_000,
             shell: None,
             palette: Palette::default(),
+            sidebar_width: 220.0,
         }
     }
 }

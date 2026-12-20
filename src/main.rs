@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod sidebar;
 mod terminal;
 
 use std::borrow::Cow;
@@ -12,9 +13,6 @@ use gpui_component::{Root, TitleBar};
 
 use crate::app::FenstrApp;
 use crate::config::Config;
-use crate::terminal::pty::ShellCommand;
-use crate::terminal::session::{GridSize, SessionOptions, TerminalSession};
-use crate::terminal::view::TerminalView;
 
 const BUNDLED_FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"),
@@ -41,21 +39,9 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
     Theme::global_mut(cx).mono_font_family = config.font_family.clone().into();
     terminal::view::init(cx);
 
-    // Real size is set on first paint, from the window bounds.
-    let session = TerminalSession::spawn(SessionOptions {
-        command: ShellCommand::user_shell(config.shell.as_deref()),
-        cwd: None,
-        env: Vec::new(),
-        size: GridSize {
-            cols: 80,
-            rows: 24,
-            cell_width: 8,
-            cell_height: 16,
-        },
-        scrollback_lines: config.scrollback_lines,
-        palette: config.palette.clone(),
-    })
-    .context("starting the shell")?;
+    app::init(cx);
+
+    let session = app::spawn_session(&config).context("starting the shell")?;
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -69,8 +55,7 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
         ..TitleBar::window_options()
     };
     let window = cx.open_window(options, move |window, cx| {
-        let terminal = cx.new(|cx| TerminalView::new(session, &config, cx));
-        let app = cx.new(|cx| FenstrApp::new(terminal, window, cx));
+        let app = cx.new(|cx| FenstrApp::new(config, session, window, cx));
         cx.new(|cx| Root::new(app, window, cx))
     });
     cx.spawn(async move |cx| {
