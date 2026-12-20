@@ -246,9 +246,13 @@ impl TerminalSession {
         *self.term.lock().mode()
     }
 
-    /// Scrolls the viewport through history; positive = up (older output).
-    pub fn scroll(&self, lines: i32) {
-        self.term.lock().scroll_display(Scroll::Delta(lines));
+    /// Scrolls the viewport through history; positive = up (older output). Returns how
+    /// many lines it actually moved (history is finite).
+    pub fn scroll(&self, lines: i32) -> i32 {
+        let mut term = self.term.lock();
+        let before = term.grid().display_offset() as i32;
+        term.scroll_display(Scroll::Delta(lines));
+        term.grid().display_offset() as i32 - before
     }
 
     pub fn scroll_to_bottom(&self) {
@@ -260,11 +264,18 @@ impl TerminalSession {
 
     /// Copies what is visible on screen, with colors resolved, so rendering can happen
     /// without holding the terminal lock.
+    #[cfg(test)]
     pub fn snapshot(&self, focused: bool) -> GridSnapshot {
+        self.snapshot_with_margin(focused, 0)
+    }
+
+    /// Like [`Self::snapshot`], plus `margin` rows above and below the screen (from
+    /// history, or blank), for smooth scrolling.
+    pub fn snapshot_with_margin(&self, focused: bool, margin: usize) -> GridSnapshot {
         let mut term = self.term.lock();
         term.is_focused = focused;
         let palette = read(&self.proxy.palette);
-        GridSnapshot::from_term(&term, &palette)
+        GridSnapshot::from_term(&term, &palette, margin)
     }
 
     pub fn set_palette(&self, palette: Palette) {
@@ -400,6 +411,8 @@ pub struct CursorSnap {
     pub col: usize,
     pub kind: CursorKind,
     pub color: Rgb,
+    /// Color for the character under a solid block cursor.
+    pub text_color: Rgb,
     /// Cursor sits on a double-width character.
     pub wide: bool,
 }
@@ -407,9 +420,14 @@ pub struct CursorSnap {
 #[derive(Debug, Clone)]
 pub struct GridSnapshot {
     pub cols: usize,
+    /// Screen rows.
     pub rows: usize,
-    /// Row-major, `rows * cols` cells.
+    /// Extra rows above and below the screen in `cells`.
+    pub margin: usize,
+    /// Row-major, `(rows + 2 * margin) * cols` cells. Screen row `r` is `cells` row
+    /// `r + margin`.
     pub cells: Vec<SnapCell>,
+    /// Row and column are screen coordinates.
     pub cursor: Option<CursorSnap>,
 }
 
@@ -426,13 +444,15 @@ fn resolve(color: Color, colors: &Colors, palette: &Palette) -> Rgb {
 }
 
 impl GridSnapshot {
-    fn from_term(term: &Term<EventProxy>, palette: &Palette) -> Self {
+    fn from_term(term: &Term<EventProxy>, palette: &Palette, margin: usize) -> Self {
         let content = term.renderable_content();
         let colors = content.colors;
         let selection = content.selection;
         let cols = term.columns();
         let rows = term.screen_lines();
         let offset = content.display_offset as i32;
+        let grid = term.grid();
+        let oldest = -(grid.history_size() as i32);
 
         let foreground = resolve(Color::Named(NamedColor::Foreground), colors, palette);
         let background = resolve(Color::Named(NamedColor::Background), colors, palette);
@@ -443,70 +463,84 @@ impl GridSnapshot {
             bg: None,
             style: CellStyle::default(),
         };
-        let mut cells = vec![blank; rows * cols];
+        let total = rows + 2 * margin;
+        let mut cells = vec![blank; total * cols];
 
-        for indexed in content.display_iter {
-            let row = indexed.point.line.0 + offset;
-            let col = indexed.point.column.0;
-            if row < 0 || row as usize >= rows || col >= cols {
-                continue;
-            }
-            let cell = indexed.cell;
-            let flags = cell.flags;
+        let lines = (0..total).filter_map(|i| {
+            let line = i as i32 - margin as i32 - offset;
+            (oldest..rows as i32).contains(&line).then_some((i, line))
+        });
+        for (row, line) in lines {
+            for (col, cell) in grid[Line(line)].into_iter().take(cols).enumerate() {
+                let point = Point::new(Line(line), Column(col));
+                let flags = cell.flags;
 
-            let mut fg = resolve(cell.fg, colors, palette);
-            let mut bg = match cell.bg {
-                Color::Named(NamedColor::Background) => None,
-                other => Some(resolve(other, colors, palette)),
-            };
-            if flags.contains(Flags::INVERSE) {
-                let old_fg = fg;
-                fg = bg.unwrap_or(background);
-                bg = Some(old_fg);
-            }
-            if flags.contains(Flags::DIM) {
-                fg = dim(fg);
-            }
-            if flags.contains(Flags::HIDDEN) {
-                fg = bg.unwrap_or(background);
-            }
-            if selection.is_some_and(|range| range.contains(indexed.point)) {
-                fg = palette.selection_foreground.unwrap_or(fg);
-                bg = Some(palette.selection_background);
-            }
+                let mut fg = resolve(cell.fg, colors, palette);
+                let mut bg = match cell.bg {
+                    Color::Named(NamedColor::Background) => None,
+                    other => Some(resolve(other, colors, palette)),
+                };
+                if flags.contains(Flags::INVERSE) {
+                    let old_fg = fg;
+                    fg = bg.unwrap_or(background);
+                    bg = Some(old_fg);
+                }
+                if flags.contains(Flags::DIM) {
+                    fg = dim(fg);
+                }
+                if flags.contains(Flags::HIDDEN) {
+                    fg = bg.unwrap_or(background);
+                }
+                if selection.is_some_and(|range| range.contains(point)) {
+                    fg = palette.selection_foreground.unwrap_or(fg);
+                    bg = Some(palette.selection_background);
+                }
 
-            let is_spacer =
-                flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
-            cells[row as usize * cols + col] = SnapCell {
-                c: if is_spacer { ' ' } else { cell.c },
-                zerowidth: cell.zerowidth().map(Box::from),
-                fg,
-                bg,
-                style: CellStyle {
-                    bold: flags.contains(Flags::BOLD),
-                    italic: flags.contains(Flags::ITALIC),
-                    underline: flags.intersects(Flags::ALL_UNDERLINES),
-                    strikeout: flags.contains(Flags::STRIKEOUT),
-                },
-            };
+                let is_spacer =
+                    flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+                cells[row * cols + col] = SnapCell {
+                    c: if is_spacer { ' ' } else { cell.c },
+                    zerowidth: cell.zerowidth().map(Box::from),
+                    fg,
+                    bg,
+                    style: CellStyle {
+                        bold: flags.contains(Flags::BOLD),
+                        italic: flags.contains(Flags::ITALIC),
+                        underline: flags.intersects(Flags::ALL_UNDERLINES),
+                        strikeout: flags.contains(Flags::STRIKEOUT),
+                    },
+                };
+            }
         }
 
-        let cursor = Self::cursor(term, &content.cursor, offset, rows, cols, colors, palette);
-        let mut snapshot = Self {
+        let mut cursor = Self::cursor(term, &content.cursor, offset, rows, cols, colors, palette);
+        // Text under a solid block cursor is drawn in the cursor text color (by default
+        // the cell's background).
+        if let Some(c) = &mut cursor {
+            let cell_bg = cells[(c.row + margin) * cols + c.col]
+                .bg
+                .unwrap_or(background);
+            c.text_color = palette.cursor_text.unwrap_or(cell_bg);
+        }
+        Self {
             cols,
             rows,
+            margin,
             cells,
             cursor,
-        };
-        // Text under a solid block cursor is drawn in the background color.
-        if let Some(c) = snapshot.cursor
-            && c.kind == CursorKind::Block
-        {
-            let i = c.row * cols + c.col;
-            let cell_bg = snapshot.cells[i].bg.unwrap_or(background);
-            snapshot.cells[i].fg = palette.cursor_text.unwrap_or(cell_bg);
         }
-        snapshot
+    }
+
+    /// The cells of screen row `row` (may be negative or past the screen, within the
+    /// margin).
+    pub fn row(&self, row: i32) -> Option<&[SnapCell]> {
+        let i = usize::try_from(row + self.margin as i32).ok()?;
+        self.cells.get(i * self.cols..(i + 1) * self.cols)
+    }
+
+    /// Mutable cell at a screen position.
+    pub fn cell_mut(&mut self, row: usize, col: usize) -> Option<&mut SnapCell> {
+        self.cells.get_mut((row + self.margin) * self.cols + col)
     }
 
     fn cursor(
@@ -537,6 +571,7 @@ impl GridSnapshot {
             col,
             kind,
             color: resolve(Color::Named(NamedColor::Cursor), colors, palette),
+            text_color: Rgb::default(),
             wide,
         })
     }
@@ -546,6 +581,8 @@ impl GridSnapshot {
     pub fn text(&self) -> String {
         self.cells
             .chunks(self.cols.max(1))
+            .skip(self.margin)
+            .take(self.rows)
             .map(|row| {
                 let line: String = row.iter().map(|c| c.c).collect();
                 line.trim_end().to_owned()
@@ -610,6 +647,31 @@ mod tests {
             "grid was: {:?}",
             snap.text()
         );
+    }
+
+    #[test]
+    fn margin_rows_come_from_history() {
+        // 5 rows: after 8 lines, l1..l3 (+ a blank) are in history.
+        let session = spawn_sh("for i in 1 2 3 4 5 6 7 8; do echo l$i; done");
+        wait_exit(&session);
+        assert_eq!(session.scroll(2), 2);
+        let snap = session.snapshot_with_margin(true, 1);
+        let line = |row: i32| -> String {
+            snap.row(row)
+                .unwrap()
+                .iter()
+                .map(|c| c.c)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        assert_eq!(snap.margin, 1);
+        assert_eq!(line(-1), "l2");
+        assert_eq!(line(0), "l3");
+        assert_eq!(line(5), "l8");
+        assert!(snap.row(-2).is_none() && snap.row(7).is_none());
+        // Scrolling stops at the end of history.
+        assert_eq!(session.scroll(100), 2);
     }
 
     #[test]

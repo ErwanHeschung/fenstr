@@ -1478,6 +1478,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "image",
  "notify",
  "portable-pty",
  "thiserror 2.0.21",

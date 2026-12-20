@@ -1,9 +1,11 @@
 //! Typed configuration with built-in defaults, and interpretation of directives.
 
-use alacritty_terminal::vte::ansi::CursorShape;
+use std::path::PathBuf;
+
+use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
 
 use super::keymap::{DEFAULT_KITTY_MOD, Keymap};
-use super::theme::Palette;
+use super::theme::{Palette, hex, parse_color};
 
 /// Family name of the bundled font (`assets/fonts/`).
 pub const BUNDLED_FONT_FAMILY: &str = "JetBrainsMono Nerd Font Mono";
@@ -14,20 +16,7 @@ pub const MAX_FONT_SIZE: f32 = 72.0;
 /// Keys from later milestones: accepted so documented settings never warn, but not
 /// applied yet.
 const NOT_YET_IMPLEMENTED: &[&str] = &[
-    "background_opacity",
-    "background_image",
-    "background_image_layout",
-    "background_image_opacity",
-    "background_tint",
-    "window_border_width",
-    "window_border_radius",
-    "active_border_color",
-    "inactive_border_color",
     "confirm_os_window_close",
-    "cursor_animation",
-    "cursor_animation_speed",
-    "cursor_trail",
-    "smooth_scroll",
     "restore_on_startup",
     "restore_auto",
     "use_starship",
@@ -47,6 +36,10 @@ fn is_kitty_theme_key(key: &str) -> bool {
         "macos_titlebar_color",
         "tab_bar_background",
         "tab_bar_margin_color",
+        // kitty fine-tuning of features Fenstr has with fixed values.
+        "cursor_trail_decay",
+        "cursor_trail_start_threshold",
+        "background_tint_gaps",
     ];
     EXACT.contains(&key)
         || key.starts_with("active_tab_")
@@ -76,13 +69,62 @@ impl Padding {
     }
 }
 
+/// How `background_image` fills the terminal (kitty names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageLayout {
+    /// Repeated at its natural size (kitty's default).
+    Tiled,
+    /// Stretched to the terminal size.
+    Scaled,
+    /// Natural size, centered.
+    Centered,
+    /// Scaled to cover the terminal, keeping its aspect ratio (kitty's `cscaled`).
+    Cover,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Border {
+    /// In pixels; 0 hides the border.
+    pub width: f32,
+    pub radius: f32,
+    pub active: Rgb,
+    pub inactive: Rgb,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Background {
+    /// Opacity of the default background color (1 = opaque).
+    pub opacity: f32,
+    /// Ask the compositor to blur what is behind a translucent window (KDE and other
+    /// compositors with a blur protocol; ignored elsewhere).
+    pub blur: bool,
+    pub image: Option<PathBuf>,
+    pub image_layout: ImageLayout,
+    pub image_opacity: f32,
+    /// How much the background color is laid over the image (0–1), for readability.
+    pub tint: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorMotion {
+    /// Glide between distant cells instead of jumping.
+    pub animation: bool,
+    /// Higher is faster (exponential smoothing rate, per second).
+    pub speed: f32,
+    pub trail: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub font_family: String,
     pub font_size: f32,
     pub palette: Palette,
     pub cursor_shape: CursorShape,
+    pub cursor_motion: CursorMotion,
+    pub smooth_scroll: bool,
     pub window_padding: Padding,
+    pub background: Background,
+    pub border: Border,
     pub scrollback_lines: usize,
     /// `None` = user's `$SHELL`, fallback `/bin/bash`.
     pub shell: Option<String>,
@@ -98,7 +140,27 @@ impl Default for Config {
             font_size: 12.0,
             palette: Palette::default(),
             cursor_shape: CursorShape::Block,
+            cursor_motion: CursorMotion {
+                animation: true,
+                speed: 28.0,
+                trail: false,
+            },
+            smooth_scroll: false,
             window_padding: Padding::uniform(8.0),
+            background: Background {
+                opacity: 1.0,
+                blur: false,
+                image: None,
+                image_layout: ImageLayout::Tiled,
+                image_opacity: 1.0,
+                tint: 0.0,
+            },
+            border: Border {
+                width: 1.0,
+                radius: 8.0,
+                active: hex(0x89b4fa),
+                inactive: hex(0x45475a),
+            },
             scrollback_lines: 10_000,
             shell: None,
             copy_on_select: false,
@@ -129,8 +191,6 @@ fn parse_bool(value: &str) -> Result<bool, String> {
 
 fn parse_f32(value: &str, min: f32, max: f32) -> Result<f32, String> {
     let v: f32 = value
-        .trim_end_matches("pt")
-        .trim_end_matches("px")
         .parse()
         .map_err(|_| format!("expected a number, got `{value}`"))?;
     if v.is_finite() && (min..=max).contains(&v) {
@@ -140,11 +200,44 @@ fn parse_f32(value: &str, min: f32, max: f32) -> Result<f32, String> {
     }
 }
 
+/// A length in pixels: a bare number or `Npx`, or `Npt` (kitty's unit, 1pt = 4/3 px).
+fn parse_length(value: &str, min: f32, max: f32) -> Result<f32, String> {
+    let px = match value.strip_suffix("pt") {
+        Some(pt) => parse_f32(pt, min * 0.75, max * 0.75)? * 4.0 / 3.0,
+        None => parse_f32(value.strip_suffix("px").unwrap_or(value), min, max)?,
+    };
+    Ok(px)
+}
+
+/// kitty's `cursor_trail` is a delay in milliseconds (0 = off); `yes`/`no` work too.
+fn parse_trail(value: &str) -> Result<bool, String> {
+    parse_bool(value).or_else(|_| {
+        value
+            .parse::<f32>()
+            .map(|ms| ms > 0.0)
+            .map_err(|_| format!("expected yes, no or a number, got `{value}`"))
+    })
+}
+
+fn parse_layout(value: &str) -> Result<ImageLayout, String> {
+    Ok(match value {
+        "tiled" | "mirror-tiled" => ImageLayout::Tiled,
+        "scaled" => ImageLayout::Scaled,
+        "centered" | "clamped" => ImageLayout::Centered,
+        "cscaled" | "cover" => ImageLayout::Cover,
+        _ => {
+            return Err(format!(
+                "expected tiled, scaled, centered or cscaled, got `{value}`"
+            ));
+        }
+    })
+}
+
 /// kitty `window_padding_width`: 1 to 4 values (top/right/bottom/left like CSS).
 fn parse_padding(value: &str) -> Result<Padding, String> {
     let nums = value
         .split_whitespace()
-        .map(|v| parse_f32(v, 0.0, 200.0))
+        .map(|v| parse_length(v, 0.0, 200.0))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(match nums.as_slice() {
         [a] => Padding::uniform(*a),
@@ -206,6 +299,33 @@ impl Config {
                 }
             }
             "window_padding_width" => self.window_padding = parse_padding(value)?,
+            "cursor_animation" => self.cursor_motion.animation = parse_bool(value)?,
+            "cursor_animation_speed" => self.cursor_motion.speed = parse_f32(value, 1.0, 200.0)?,
+            "cursor_trail" => self.cursor_motion.trail = parse_trail(value)?,
+            "smooth_scroll" => self.smooth_scroll = parse_bool(value)?,
+            "background_opacity" => self.background.opacity = parse_f32(value, 0.0, 1.0)?,
+            // kitty: blur radius, 0 = off. The compositor picks the radius.
+            "background_blur" => {
+                self.background.blur = parse_f32(value, 0.0, 1000.0)
+                    .map_err(|_| format!("expected a number, got `{value}`"))?
+                    > 0.0;
+            }
+            // The loader has already made the path absolute.
+            "background_image" => {
+                self.background.image = match value {
+                    "" | "none" => None,
+                    v => Some(PathBuf::from(v)),
+                }
+            }
+            "background_image_layout" => self.background.image_layout = parse_layout(value)?,
+            "background_image_opacity" => {
+                self.background.image_opacity = parse_f32(value, 0.0, 1.0)?;
+            }
+            "background_tint" => self.background.tint = parse_f32(value, 0.0, 1.0)?,
+            "window_border_width" => self.border.width = parse_length(value, 0.0, 20.0)?,
+            "window_border_radius" => self.border.radius = parse_length(value, 0.0, 64.0)?,
+            "active_border_color" => self.border.active = parse_color(value)?,
+            "inactive_border_color" => self.border.inactive = parse_color(value)?,
             "scrollback_lines" => {
                 self.scrollback_lines = value
                     .parse::<usize>()
@@ -298,10 +418,50 @@ mod tests {
     }
 
     #[test]
+    fn visual_settings() {
+        let mut c = Config::default();
+        apply(&mut c, "background_opacity", "0.85").unwrap();
+        apply(&mut c, "background_blur", "20").unwrap();
+        apply(&mut c, "background_image_layout", "cscaled").unwrap();
+        apply(&mut c, "background_tint", "0.3").unwrap();
+        apply(&mut c, "window_border_width", "1.5pt").unwrap();
+        apply(&mut c, "window_border_radius", "0").unwrap();
+        apply(&mut c, "active_border_color", "#b4befe").unwrap();
+        apply(&mut c, "cursor_trail", "1").unwrap();
+        apply(&mut c, "cursor_animation", "no").unwrap();
+        assert_eq!(c.background.opacity, 0.85);
+        assert!(c.background.blur);
+        assert_eq!(c.background.image_layout, ImageLayout::Cover);
+        assert_eq!(c.background.tint, 0.3);
+        assert_eq!(c.border.width, 2.0);
+        assert_eq!(c.border.radius, 0.0);
+        assert_eq!(c.border.active, hex(0xb4befe));
+        assert!(c.cursor_motion.trail);
+        assert!(!c.cursor_motion.animation);
+
+        apply(&mut c, "background_image", "/tmp/bg.png").unwrap();
+        assert_eq!(c.background.image, Some(PathBuf::from("/tmp/bg.png")));
+        apply(&mut c, "background_image", "none").unwrap();
+        assert_eq!(c.background.image, None);
+
+        assert!(apply(&mut c, "background_opacity", "1.5").is_err());
+        assert!(apply(&mut c, "background_image_layout", "zoomed").is_err());
+        assert!(apply(&mut c, "cursor_trail", "maybe").is_err());
+    }
+
+    #[test]
+    fn padding_accepts_points() {
+        let mut c = Config::default();
+        apply(&mut c, "window_padding_width", "6pt 3px").unwrap();
+        assert_eq!(c.window_padding.top, 8.0);
+        assert_eq!(c.window_padding.left, 3.0);
+    }
+
+    #[test]
     fn classifies_other_keys() {
         let mut c = Config::default();
         assert_eq!(
-            apply(&mut c, "background_opacity", "0.8"),
+            apply(&mut c, "restore_on_startup", "ask"),
             Ok(Applied::NotYetImplemented)
         );
         assert_eq!(

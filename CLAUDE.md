@@ -80,7 +80,8 @@ src/
     pty.rs             // spawn shell, reader/writer threads, resize
     view.rs            // full-size terminal rendering (grid -> GPUI elements)
     thumbnail.rs       // scaled-down render of the same grid
-    cursor.rs          // cursor interpolation
+    cursor.rs          // cursor interpolation + trail
+    glyphs.rs          // box-drawing / block / Powerline chars as vector shapes
   shell/
     integration.rs     // build env + injected rc files per shell (zsh/bash/fish)
     rc/                // embedded rc templates (include_str!)
@@ -291,7 +292,7 @@ color0 … color15
 cursor_shape              block|beam|underline
 background_opacity        0.85
 background_image          ~/Pictures/bg.png
-background_image_layout   scaled
+background_image_layout   scaled       # kitty names: tiled (default) | scaled | centered | cscaled
 background_image_opacity  0.25
 background_tint           0.0
 window_padding_width      8
@@ -331,6 +332,8 @@ map ctrl+equal            font_increase
 map ctrl+minus            font_decrease
 ```
 
+- Lengths (padding, border): bare number or `Npx` = pixels, `Npt` = points (×4/3).
+- `background_blur` (kitty, radius > 0) requests `WindowBackgroundAppearance::Blurred`.
 - Unknown keys: log a warning, never crash.
 - Optionally read colors/fonts from the user's `~/.config/kitty/kitty.conf` when
   `import_kitty_config yes`.

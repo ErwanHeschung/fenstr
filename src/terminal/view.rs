@@ -1,26 +1,40 @@
 //! Full-size terminal view: paints a [`GridSnapshot`] and forwards input to the session.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
 
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::Rgb;
 use gpui::prelude::*;
 use gpui::{
-    App, BorderStyle, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font,
-    FontStyle, FontWeight, Hsla, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point, Rgba, ScrollEvent, ShapedLine,
-    StrikethroughStyle, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, font,
-    point, px, quad, size, transparent_black,
+    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, EventEmitter,
+    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, KeyBinding, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, PathBuilder, Pixels,
+    Point, RenderImage, Rgba, ScrollEvent, ShapedLine, Size, StrikethroughStyle, Subscription,
+    Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, font, point, px, quad,
+    size, transparent_black,
 };
 
+use super::cursor::{CellPos, CursorAnimator, convex_hull};
+use super::glyphs::{self, Shape};
 use super::keys::{self, KeyInput, KeyModes};
 use super::session::{
     CellStyle, CursorKind, GridSize, GridSnapshot, SelectionKind, SessionEvent, SnapCell,
     TerminalSession, ViewportPoint,
 };
 use crate::config::Config;
-use crate::config::model::Padding;
+use crate::config::model::{Border, CursorMotion, ImageLayout, Padding};
+
+/// Space between the terminal border and the window edges.
+const FRAME_GAP: f32 = 4.0;
+/// Smooth scroll: decay rate per second of the remaining offset.
+const SCROLL_SPEED: f32 = 18.0;
+/// Wheel jumps larger than this (in lines) are not animated.
+const MAX_SMOOTH_LINES: f32 = 24.0;
+/// Opacity of the cursor trail.
+const TRAIL_ALPHA: f32 = 0.45;
 
 const CONTEXT: &str = "Terminal";
 
@@ -59,14 +73,79 @@ struct Geometry {
     rows: usize,
 }
 
-pub struct TerminalView {
-    session: Rc<TerminalSession>,
-    focus_handle: FocusHandle,
+/// Remaining smooth-scroll offset, in lines (the grid is drawn shifted by it).
+#[derive(Debug, Default, Clone, Copy)]
+struct ScrollAnim {
+    offset: f32,
+    last_frame: Option<Instant>,
+}
+
+impl ScrollAnim {
+    /// Decays the offset to `now` and returns it.
+    fn step(&mut self, now: Instant) -> f32 {
+        if self.offset == 0.0 {
+            self.last_frame = None;
+            return 0.0;
+        }
+        let dt = self
+            .last_frame
+            .map_or(1.0 / 60.0, |last| {
+                now.saturating_duration_since(last).as_secs_f32()
+            })
+            .min(1.0 / 30.0);
+        self.offset *= (-dt * SCROLL_SPEED).exp();
+        if self.offset.abs() < 0.01 {
+            self.offset = 0.0;
+        }
+        self.last_frame = Some(now);
+        self.offset
+    }
+}
+
+/// Everything about how the view looks that comes from the configuration.
+#[derive(Clone)]
+struct Look {
     font: Font,
     font_size: Pixels,
     padding: Padding,
-    background: Hsla,
+    background: Rgb,
+    background_opacity: f32,
+    image_layout: ImageLayout,
+    image_opacity: f32,
+    tint: f32,
+    border: Border,
+    motion: CursorMotion,
+    smooth_scroll: bool,
     copy_on_select: bool,
+}
+
+impl Look {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            font: font(config.font_family.clone()),
+            font_size: px(config.font_size),
+            padding: config.window_padding,
+            background: config.palette.background,
+            background_opacity: config.background.opacity,
+            image_layout: config.background.image_layout,
+            image_opacity: config.background.image_opacity,
+            tint: config.background.tint,
+            border: config.border.clone(),
+            motion: config.cursor_motion,
+            smooth_scroll: config.smooth_scroll,
+            copy_on_select: config.copy_on_select,
+        }
+    }
+}
+
+pub struct TerminalView {
+    session: Rc<TerminalSession>,
+    focus_handle: FocusHandle,
+    look: Look,
+    image: Option<Arc<RenderImage>>,
+    cursor: Rc<RefCell<CursorAnimator>>,
+    scroll_anim: Rc<Cell<ScrollAnim>>,
+    _activation: Option<Subscription>,
     metrics: Option<CellMetrics>,
     geometry: Rc<Cell<Option<Geometry>>>,
     /// A left-button drag selection is in progress.
@@ -105,11 +184,11 @@ impl TerminalView {
         Self {
             session,
             focus_handle: cx.focus_handle(),
-            font: font(config.font_family.clone()),
-            font_size: px(config.font_size),
-            padding: config.window_padding,
-            background: hsla(config.palette.background),
-            copy_on_select: config.copy_on_select,
+            look: Look::from_config(config),
+            image: None,
+            cursor: Rc::default(),
+            scroll_anim: Rc::default(),
+            _activation: None,
             metrics: None,
             geometry: Rc::new(Cell::new(None)),
             selecting: false,
@@ -120,11 +199,7 @@ impl TerminalView {
 
     /// Applies a (re)loaded configuration to this terminal.
     pub fn apply_config(&mut self, config: &Config, cx: &mut Context<Self>) {
-        self.font = font(config.font_family.clone());
-        self.font_size = px(config.font_size);
-        self.padding = config.window_padding;
-        self.background = hsla(config.palette.background);
-        self.copy_on_select = config.copy_on_select;
+        self.look = Look::from_config(config);
         self.metrics = None;
         self.session.set_palette(config.palette.clone());
         self.session
@@ -132,9 +207,24 @@ impl TerminalView {
         cx.notify();
     }
 
+    pub fn set_background_image(
+        &mut self,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.image = image;
+        cx.notify();
+    }
+
+    fn stop_scroll_animation(&self) {
+        self.scroll_anim.set(ScrollAnim::default());
+    }
+
     fn handle_session_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
         match event {
             SessionEvent::Wakeup => {
+                // Output arriving: animating would only slow bulk output down.
+                self.stop_scroll_animation();
                 self.session.clear_dirty();
                 cx.notify();
             }
@@ -153,14 +243,15 @@ impl TerminalView {
             return m;
         }
         let text_system = window.text_system();
-        let font_id = text_system.resolve_font(&self.font);
+        let (font, font_size) = (&self.look.font, self.look.font_size);
+        let font_id = text_system.resolve_font(font);
         let width = cx
             .text_system()
-            .advance(font_id, self.font_size, 'm')
+            .advance(font_id, font_size, 'm')
             .map(|s| s.width)
-            .unwrap_or(self.font_size * 0.6);
-        let ascent = text_system.ascent(font_id, self.font_size);
-        let descent = text_system.descent(font_id, self.font_size);
+            .unwrap_or(font_size * 0.6);
+        let ascent = text_system.ascent(font_id, font_size);
+        let descent = text_system.descent(font_id, font_size);
         let m = CellMetrics {
             width,
             height: (ascent + descent.abs()).ceil(),
@@ -191,6 +282,7 @@ impl TerminalView {
             return;
         }
         let bracketed = self.session.mode().contains(TermMode::BRACKETED_PASTE);
+        self.stop_scroll_animation();
         self.session.scroll_to_bottom();
         self.session.write(&keys::paste(text, bracketed));
         cx.notify();
@@ -216,6 +308,7 @@ impl TerminalView {
         };
         if let Some(bytes) = keys::encode(&input, modes) {
             self.session.clear_selection();
+            self.stop_scroll_animation();
             self.session.scroll_to_bottom();
             self.session.write(&bytes);
             cx.stop_propagation();
@@ -248,8 +341,17 @@ impl TerminalView {
                     .write(&seq.repeat(lines.unsigned_abs() as usize));
             }
         } else {
-            self.session.scroll(lines);
-            cx.notify();
+            let moved = self.session.scroll(lines);
+            if moved != 0 {
+                let mut anim = self.scroll_anim.get();
+                // Drawn where the old content was, then eased into place.
+                anim.offset -= moved as f32;
+                if !self.look.smooth_scroll || anim.offset.abs() > MAX_SMOOTH_LINES {
+                    anim = ScrollAnim::default();
+                }
+                self.scroll_anim.set(anim);
+                cx.notify();
+            }
         }
     }
 
@@ -308,7 +410,7 @@ impl TerminalView {
         }
         if let Some(text) = self.session.selection_text() {
             cx.write_to_primary(ClipboardItem::new_string(text.clone()));
-            if self.copy_on_select {
+            if self.look.copy_on_select {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
         }
@@ -331,27 +433,148 @@ impl Focusable for TerminalView {
 /// Everything computed in prepaint and consumed in paint.
 struct Prepared {
     snapshot: GridSnapshot,
-    lines: Vec<(usize, ShapedLine)>,
+    lines: Vec<(i32, ShapedLine)>,
+    /// Cells drawn as shapes: screen row, column, character, color.
+    custom: Vec<(i32, usize, char, Rgb)>,
     origin: Point<Pixels>,
     metrics: CellMetrics,
+    /// Smooth-scroll shift, in rows.
+    shift: f32,
+    cursor_pos: CellPos,
+    trail: Option<CellPos>,
+    /// While scrolling, rows are clipped so they don't slide over the padding.
+    clip: Option<Bounds<Pixels>>,
 }
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._activation.is_none() {
+            // The border color and the cursor style follow window focus.
+            self._activation = Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        }
         let metrics = self.metrics(window, cx);
         let session = self.session.clone();
         let geometry = self.geometry.clone();
-        let focused = self.focus_handle.is_focused(window);
-        let base_font = self.font.clone();
-        let font_size = self.font_size;
-        let padding = self.padding;
+        let cursor = self.cursor.clone();
+        let scroll_anim = self.scroll_anim.clone();
+        let active = self.focus_handle.is_focused(window) && window.is_window_active();
+        let look = self.look.clone();
+        let base_font = look.font.clone();
+        let font_size = look.font_size;
+        let padding = look.padding;
+        let motion = look.motion;
+
+        let background = hsla(look.background);
+        // Whole pixels: a fractional border (kitty's `1.2pt`) would look blurry.
+        let border_width = if look.border.width > 0.0 {
+            px(look.border.width.round().max(1.0))
+        } else {
+            px(0.0)
+        };
+        let radius = px(look.border.radius);
+        let inner_radius = (radius - border_width).max(px(0.0));
+        let gap = if look.border.width > 0.0 {
+            px(FRAME_GAP)
+        } else {
+            px(0.0)
+        };
+        let border_color = hsla(if active {
+            look.border.active
+        } else {
+            look.border.inactive
+        });
+
+        let image_layer = self.image.clone().map(|image| {
+            let layout = look.image_layout;
+            div()
+                .absolute()
+                .inset_0()
+                .opacity(look.image_opacity)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            paint_image_layer(bounds, &image, layout, inner_radius, window);
+                        },
+                    )
+                    .size_full(),
+                )
+        });
+        let tint_layer = (self.image.is_some() && look.tint > 0.0).then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(inner_radius)
+                .bg(background.opacity(look.tint))
+        });
+
+        let grid = canvas(
+            move |bounds, window, _| {
+                let grid = grid_size(bounds, padding, metrics);
+                session.resize(grid);
+                let now = Instant::now();
+                let mut anim = scroll_anim.get();
+                let shift = anim.step(now);
+                scroll_anim.set(anim);
+                let margin = shift.abs().ceil() as usize;
+                let mut snapshot = session.snapshot_with_margin(active, margin);
+
+                let mut cursor = cursor.borrow_mut();
+                let moving = cursor.update(snapshot.cursor.map(|c| (c.row, c.col)), now, motion);
+                if moving || shift != 0.0 {
+                    window.request_animation_frame();
+                }
+                // Recolor the text under a block cursor only once it has arrived, or the
+                // character would turn invisible while the cursor is still on its way.
+                if let Some(c) = snapshot.cursor
+                    && c.kind == CursorKind::Block
+                    && cursor.is_settled()
+                    && shift == 0.0
+                    && let Some(cell) = snapshot.cell_mut(c.row, c.col)
+                {
+                    cell.fg = c.text_color;
+                }
+
+                let (lines, custom) = shape_rows(&snapshot, &base_font, font_size, metrics, window);
+                let origin = point(
+                    bounds.origin.x + px(padding.left),
+                    bounds.origin.y + px(padding.top),
+                );
+                geometry.set(Some(Geometry {
+                    origin,
+                    metrics,
+                    cols: snapshot.cols,
+                    rows: snapshot.rows,
+                }));
+                let clip = (shift != 0.0).then(|| {
+                    Bounds::new(
+                        point(bounds.origin.x, origin.y),
+                        size(bounds.size.width, metrics.height * snapshot.rows as f32),
+                    )
+                });
+                Prepared {
+                    snapshot,
+                    lines,
+                    custom,
+                    origin,
+                    metrics,
+                    shift,
+                    cursor_pos: cursor.pos(),
+                    trail: cursor.trail(),
+                    clip,
+                }
+            },
+            |_, prepared, window, cx| paint_grid(prepared, window, cx),
+        )
+        .size_full();
 
         div()
             .id("terminal")
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(self.background)
+            .bg(background.opacity(look.background_opacity))
+            .p(gap)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_down))
@@ -366,33 +589,88 @@ impl Render for TerminalView {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_selection(cx)),
             )
             .child(
-                canvas(
-                    move |bounds, window, _| {
-                        let grid = grid_size(bounds, padding, metrics);
-                        session.resize(grid);
-                        let snapshot = session.snapshot(focused);
-                        let lines = shape_rows(&snapshot, &base_font, font_size, metrics, window);
-                        let origin = point(
-                            bounds.origin.x + px(padding.left),
-                            bounds.origin.y + px(padding.top),
-                        );
-                        geometry.set(Some(Geometry {
-                            origin,
-                            metrics,
-                            cols: snapshot.cols,
-                            rows: snapshot.rows,
-                        }));
-                        Prepared {
-                            snapshot,
-                            lines,
-                            origin,
-                            metrics,
-                        }
-                    },
-                    |_, prepared, window, cx| paint_grid(prepared, window, cx),
-                )
-                .size_full(),
+                div()
+                    .relative()
+                    .size_full()
+                    .rounded(radius)
+                    .border(border_width)
+                    .border_color(border_color)
+                    .children(image_layer)
+                    .children(tint_layer)
+                    .child(grid),
             )
+    }
+}
+
+/// Tiles beyond this count fall back to stretching (tiny images on huge windows).
+const MAX_TILES: usize = 4096;
+
+fn paint_image_layer(
+    bounds: Bounds<Pixels>,
+    image: &Arc<RenderImage>,
+    layout: ImageLayout,
+    radius: Pixels,
+    window: &mut Window,
+) {
+    let scale = window.scale_factor();
+    let device = image.size(0);
+    let natural = size(
+        px(device.width.0 as f32 / scale),
+        px(device.height.0 as f32 / scale),
+    );
+    if natural.width <= px(0.0) || natural.height <= px(0.0) {
+        return;
+    }
+    let centered = |sz: Size<Pixels>| {
+        Bounds::new(
+            point(
+                bounds.origin.x + (bounds.size.width - sz.width) / 2.0,
+                bounds.origin.y + (bounds.size.height - sz.height) / 2.0,
+            ),
+            sz,
+        )
+    };
+    let placements: Vec<Bounds<Pixels>> = match layout {
+        ImageLayout::Scaled => vec![bounds],
+        ImageLayout::Centered => vec![centered(natural)],
+        ImageLayout::Cover => {
+            let s = (bounds.size.width / natural.width).max(bounds.size.height / natural.height);
+            vec![centered(size(natural.width * s, natural.height * s))]
+        }
+        ImageLayout::Tiled => {
+            let cols = (bounds.size.width / natural.width).ceil().max(1.0) as usize;
+            let rows = (bounds.size.height / natural.height).ceil().max(1.0) as usize;
+            if cols.saturating_mul(rows) > MAX_TILES {
+                vec![bounds]
+            } else {
+                (0..rows)
+                    .flat_map(|r| {
+                        (0..cols).map(move |c| {
+                            Bounds::new(
+                                point(
+                                    bounds.origin.x + natural.width * c as f32,
+                                    bounds.origin.y + natural.height * r as f32,
+                                ),
+                                natural,
+                            )
+                        })
+                    })
+                    .collect()
+            }
+        }
+    };
+    for placed in placements {
+        if let Err(e) = window.paint_image(
+            bounds,
+            placed,
+            Corners::all(radius),
+            image.clone(),
+            0,
+            false,
+        ) {
+            tracing::warn!("background image paint failed: {e:#}");
+            break;
+        }
     }
 }
 
@@ -421,22 +699,32 @@ fn run_font(base: &Font, style: CellStyle) -> Font {
 
 /// Shapes each non-empty row as one line. `force_width` pins every glyph to the cell grid
 /// (combining marks stay attached), so a row is one shaping call regardless of styles.
+/// Box-drawing and Powerline characters are left out of the text and returned apart.
+#[allow(clippy::type_complexity)]
 fn shape_rows(
     snapshot: &GridSnapshot,
     base_font: &Font,
     font_size: Pixels,
     metrics: CellMetrics,
     window: &Window,
-) -> Vec<(usize, ShapedLine)> {
+) -> (Vec<(i32, ShapedLine)>, Vec<(i32, usize, char, Rgb)>) {
     let mut lines = Vec::new();
-    for (row, cells) in snapshot
-        .cells
-        .chunks(snapshot.cols.max(1))
-        .take(snapshot.rows)
-        .enumerate()
-    {
+    let mut custom = Vec::new();
+    let margin = snapshot.margin as i32;
+    for row in -margin..snapshot.rows as i32 + margin {
+        let Some(cells) = snapshot.row(row) else {
+            continue;
+        };
+        for (col, cell) in cells.iter().enumerate() {
+            if glyphs::is_custom(cell.c) {
+                custom.push((row, col, cell.c, cell.fg));
+            }
+        }
         let visible = |c: &SnapCell| {
-            c.c != ' ' || c.zerowidth.is_some() || c.style.underline || c.style.strikeout
+            (c.c != ' ' && !glyphs::is_custom(c.c))
+                || c.zerowidth.is_some()
+                || c.style.underline
+                || c.style.strikeout
         };
         let Some(last) = cells.iter().rposition(visible) else {
             continue;
@@ -447,7 +735,11 @@ fn shape_rows(
         let mut run_key: Option<(Rgb, CellStyle)> = None;
         for cell in &cells[..=last] {
             let start = text.len();
-            text.push(cell.c);
+            text.push(if glyphs::is_custom(cell.c) {
+                ' '
+            } else {
+                cell.c
+            });
             if let Some(zw) = &cell.zerowidth {
                 text.extend(zw.iter());
             }
@@ -482,28 +774,38 @@ fn shape_rows(
                 .shape_line(text.into(), font_size, &runs, Some(metrics.width));
         lines.push((row, line));
     }
-    lines
+    (lines, custom)
 }
 
 fn paint_grid(prepared: Prepared, window: &mut Window, cx: &mut App) {
+    let clip = prepared.clip.map(|bounds| ContentMask { bounds });
+    window.with_content_mask(clip, |window| paint_layers(prepared, window, cx));
+}
+
+fn paint_layers(prepared: Prepared, window: &mut Window, cx: &mut App) {
     let Prepared {
         snapshot,
         lines,
+        custom,
         origin,
         metrics,
+        shift,
+        cursor_pos,
+        trail,
+        clip: _,
     } = prepared;
     let (w, h) = (metrics.width, metrics.height);
-    let cell_origin =
-        |row: usize, col: usize| point(origin.x + w * col as f32, origin.y + h * row as f32);
+    let x_of = |col: f32| origin.x + w * col;
+    let y_of = |row: f32| origin.y + h * (row + shift);
+    let cell_origin = |row: i32, col: usize| point(x_of(col as f32), y_of(row as f32));
+    let margin = snapshot.margin as i32;
 
     // Explicit backgrounds only, merged into horizontal runs. Default-bg cells paint
-    // nothing so the window background (and later the background image) shows through.
-    for (row, cells) in snapshot
-        .cells
-        .chunks(snapshot.cols.max(1))
-        .take(snapshot.rows)
-        .enumerate()
-    {
+    // nothing so the background color and image show through.
+    for row in -margin..snapshot.rows as i32 + margin {
+        let Some(cells) = snapshot.row(row) else {
+            continue;
+        };
         let mut col = 0;
         while col < cells.len() {
             let Some(bg) = cells[col].bg else {
@@ -520,32 +822,121 @@ fn paint_grid(prepared: Prepared, window: &mut Window, cx: &mut App) {
     }
 
     if let Some(cursor) = snapshot.cursor {
-        let at = cell_origin(cursor.row, cursor.col);
         let width = if cursor.wide { w * 2.0 } else { w };
         let color = hsla(cursor.color);
         let thin = px(2.0);
-        let quad_ = match cursor.kind {
-            CursorKind::Block => fill(Bounds::new(at, size(width, h)), color),
+        let rect_at = |pos: CellPos| {
+            let at = point(x_of(pos.col), y_of(pos.row));
+            match cursor.kind {
+                CursorKind::Beam => Bounds::new(at, size(thin, h)),
+                CursorKind::Underline => {
+                    Bounds::new(point(at.x, at.y + h - thin), size(width, thin))
+                }
+                CursorKind::Block | CursorKind::HollowBlock => Bounds::new(at, size(width, h)),
+            }
+        };
+        if let Some(tail) = trail
+            && cursor.kind != CursorKind::HollowBlock
+        {
+            paint_trail(
+                rect_at(tail),
+                rect_at(cursor_pos),
+                color.opacity(TRAIL_ALPHA),
+                window,
+            );
+        }
+        let bounds = rect_at(cursor_pos);
+        window.paint_quad(match cursor.kind {
             CursorKind::HollowBlock => quad(
-                Bounds::new(at, size(width, h)),
+                bounds,
                 px(0.0),
                 transparent_black(),
                 px(1.0),
                 color,
                 BorderStyle::Solid,
             ),
-            CursorKind::Beam => fill(Bounds::new(at, size(thin, h)), color),
-            CursorKind::Underline => fill(
-                Bounds::new(point(at.x, at.y + h - thin), size(width, thin)),
-                color,
-            ),
-        };
-        window.paint_quad(quad_);
+            _ => fill(bounds, color),
+        });
+    }
+
+    let light = (f32::from(w) / 8.0).round().max(1.0);
+    for (row, col, c, fg) in custom {
+        if let Some(shapes) = glyphs::shapes(c, f32::from(w), f32::from(h), light) {
+            paint_shapes(cell_origin(row, col), &shapes, hsla(fg), window);
+        }
     }
 
     for (row, line) in lines {
         if let Err(e) = line.paint(cell_origin(row, 0), h, TextAlign::Left, None, window, cx) {
             tracing::warn!("text paint failed: {e:#}");
+        }
+    }
+}
+
+fn paint_polygon(
+    points: impl IntoIterator<Item = Point<Pixels>>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mut points = points.into_iter();
+    let Some(first) = points.next() else {
+        return;
+    };
+    let mut builder = PathBuilder::fill();
+    builder.move_to(first);
+    for p in points {
+        builder.line_to(p);
+    }
+    builder.close();
+    match builder.build() {
+        Ok(path) => window.paint_path(path, color),
+        Err(e) => tracing::debug!("cannot build path: {e}"),
+    }
+}
+
+/// Streak joining the cursor's previous and current rectangles.
+fn paint_trail(from: Bounds<Pixels>, to: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let corners = |b: Bounds<Pixels>| [b.origin, b.top_right(), b.bottom_right(), b.bottom_left()];
+    let pts: Vec<(f32, f32)> = corners(from)
+        .into_iter()
+        .chain(corners(to))
+        .map(|p| (f32::from(p.x), f32::from(p.y)))
+        .collect();
+    let hull = convex_hull(&pts);
+    paint_polygon(
+        hull.into_iter().map(|(x, y)| point(px(x), px(y))),
+        color,
+        window,
+    );
+}
+
+fn paint_shapes(at: Point<Pixels>, shapes: &[Shape], color: Hsla, window: &mut Window) {
+    let (ox, oy) = (f32::from(at.x), f32::from(at.y));
+    let scale = window.scale_factor();
+    // Snap to device pixels so lines in neighbouring cells meet exactly.
+    let snap = |v: f32| (v * scale).round() / scale;
+    for shape in shapes {
+        match shape {
+            Shape::Rect { x, y, w, h, alpha } => {
+                let (x0, y0) = (snap(ox + x), snap(oy + y));
+                let (x1, y1) = (snap(ox + x + w), snap(oy + y + h));
+                // Never let a thin line round away to nothing.
+                let min = 1.0 / scale;
+                let width = if *w > 0.0 { (x1 - x0).max(min) } else { 0.0 };
+                let height = if *h > 0.0 { (y1 - y0).max(min) } else { 0.0 };
+                if width <= 0.0 || height <= 0.0 {
+                    continue;
+                }
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x0), px(y0)), size(px(width), px(height))),
+                    color.opacity(*alpha),
+                ));
+            }
+            Shape::Polygon(pts) => paint_polygon(
+                pts.iter().map(|(x, y)| point(px(ox + x), px(oy + y))),
+                color,
+                window,
+            ),
         }
     }
 }

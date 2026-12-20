@@ -1,14 +1,16 @@
 //! Root view: client-side title bar, sidebar (≥ 2 terminals) and the active terminal.
 
+mod background;
 mod state;
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, Focusable, KeyDownEvent, SharedString, Subscription, Task, Window, div,
-    px,
+    App, Context, Entity, Focusable, KeyDownEvent, RenderImage, SharedString, Subscription, Task,
+    Window, WindowBackgroundAppearance, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::notification::Notification;
@@ -90,6 +92,11 @@ pub struct FenstrApp {
     terminals: TerminalList<Entry>,
     /// Name shown for a terminal until its shell sets a title.
     default_title: SharedString,
+    /// Decoded `background_image`, shared by all terminals.
+    image: Option<Arc<RenderImage>>,
+    /// Which file (and version of it) `image` is, or is being loaded from.
+    image_stamp: Option<background::ImageStamp>,
+    _image_task: Option<Task<()>>,
     _reload_task: Task<()>,
 }
 
@@ -138,9 +145,13 @@ impl FenstrApp {
             reload_tx,
             terminals: TerminalList::new(first),
             default_title,
+            image: None,
+            image_stamp: None,
+            _image_task: None,
             _reload_task: reload_task,
         };
         this.watch(&files);
+        this.apply_window_look(window, cx);
         // Notifications live in gpui-component's Root, which wraps this view and only
         // exists once the window is built: report startup problems after the first frame.
         cx.on_next_frame(window, move |this, window, cx| {
@@ -208,6 +219,7 @@ impl FenstrApp {
 
         self.config = Rc::new(loaded.config);
         self.apply_config_to_terminals(cx);
+        self.apply_window_look(window, cx);
         self.watch(&loaded.files);
         self.report_warnings(&loaded.warnings, window, cx);
         cx.notify();
@@ -279,6 +291,63 @@ impl FenstrApp {
         }
     }
 
+    /// Window transparency/blur and the background image, from the current config.
+    fn apply_window_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bg = &self.config.background;
+        // Client-side decorations already make the surface translucent; blur needs asking.
+        window.set_background_appearance(if bg.blur && bg.opacity < 1.0 {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Transparent
+        });
+
+        let wanted = bg.image.as_deref().map(background::stamp);
+        if wanted == self.image_stamp {
+            return;
+        }
+        self.image_stamp = wanted.clone();
+        let Some((path, _)) = wanted else {
+            self._image_task = None;
+            self.set_image(None, window, cx);
+            return;
+        };
+        let decoding = cx.background_executor().spawn({
+            let path = path.clone();
+            async move { background::decode(&path) }
+        });
+        self._image_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = decoding.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(image) => this.set_image(Some(Arc::new(image)), window, cx),
+                Err(e) => {
+                    this.set_image(None, window, cx);
+                    let warning = Warning {
+                        location: None,
+                        message: format!("cannot load {}: {e:#}", path.display()),
+                    };
+                    this.report_warnings(&[warning], window, cx);
+                }
+            });
+        }));
+    }
+
+    fn set_image(
+        &mut self,
+        image: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old) = std::mem::replace(&mut self.image, image.clone()) {
+            // Frees the GPU texture.
+            cx.drop_image(old, Some(window));
+        }
+        for entry in self.terminals.iter() {
+            entry
+                .view
+                .update(cx, |view, cx| view.set_background_image(image.clone(), cx));
+        }
+    }
+
     fn make_entry(
         config: &Config,
         session: TerminalSession,
@@ -305,6 +374,10 @@ impl FenstrApp {
                     window,
                     cx,
                 );
+                let image = self.image.clone();
+                entry
+                    .view
+                    .update(cx, |view, cx| view.set_background_image(image, cx));
                 self.terminals.push(entry);
                 self.after_switch(window, cx);
             }

@@ -97,7 +97,7 @@ fn load_text(
             continue;
         }
 
-        let target = resolve_include(value, dir);
+        let target = resolve_path(value, dir);
         let warn = |message: String| Warning {
             location: Some(location.clone()),
             message,
@@ -132,7 +132,7 @@ fn split_line(raw: &str) -> Option<(&str, &str)> {
 }
 
 /// Expands `~` and `$VAR` / `${VAR}`, then resolves relative paths against `dir`.
-fn resolve_include(value: &str, dir: &Path) -> PathBuf {
+pub fn resolve_path(value: &str, dir: &Path) -> PathBuf {
     let expanded = expand_env(value);
     let path = match expanded.strip_prefix("~/") {
         Some(rest) => match std::env::var_os("HOME") {
@@ -281,11 +281,11 @@ mod tests {
         assert_eq!(expand_env("$HOME/x"), format!("{home}/x"));
         assert_eq!(expand_env("a$"), "a$");
         assert_eq!(
-            resolve_include("~/t.conf", Path::new("/c")),
+            resolve_path("~/t.conf", Path::new("/c")),
             PathBuf::from(format!("{home}/t.conf"))
         );
         assert_eq!(
-            resolve_include("t.conf", Path::new("/c")),
+            resolve_path("t.conf", Path::new("/c")),
             PathBuf::from("/c/t.conf")
         );
     }

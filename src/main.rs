@@ -49,6 +49,9 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
     Theme::change(ThemeMode::Dark, None, cx);
     // Widgets that use the theme's monospace font get the bundled one too.
     Theme::global_mut(cx).mono_font_family = BUNDLED_FONT_FAMILY.into();
+    // The root surface behind everything stays clear: terminals paint their own
+    // background, with `background_opacity`, and the window must not be opaque beneath.
+    Theme::global_mut(cx).tokens.background = gpui::transparent_black().into();
     terminal::view::init(cx);
 
     let paths = ConfigPaths::detect();

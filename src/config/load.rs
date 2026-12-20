@@ -26,6 +26,15 @@ fn is_kitty_import_key(key: &str) -> bool {
             | "selection_foreground"
             | "selection_background"
             | "window_padding_width"
+            | "background_opacity"
+            | "background_blur"
+            | "background_image"
+            | "background_image_layout"
+            | "background_tint"
+            | "window_border_width"
+            | "active_border_color"
+            | "inactive_border_color"
+            | "cursor_trail"
     ) || key
         .strip_prefix("color")
         .is_some_and(|n| n.parse::<u8>().is_ok())
@@ -99,14 +108,14 @@ fn load_with(paths: &ConfigPaths, read: &dyn Fn(&Path) -> io::Result<String>) ->
             .iter()
             .filter(|d| is_kitty_import_key(&d.key))
         {
-            if let Err(message) = config.apply(&d.key, &d.value, &kitty_mod) {
+            if let Err(message) = apply(&mut config, d, &kitty_mod) {
                 warnings.push(warning(d, message));
             }
         }
     }
 
     for d in &user.directives {
-        match config.apply(&d.key, &d.value, &kitty_mod) {
+        match apply(&mut config, d, &kitty_mod) {
             Ok(Applied::Set | Applied::Ignored) => {}
             Ok(Applied::NotYetImplemented) => {
                 tracing::debug!("{}: `{}` is not implemented yet", d.location, d.key);
@@ -123,6 +132,16 @@ fn load_with(paths: &ConfigPaths, read: &dyn Fn(&Path) -> io::Result<String>) ->
         warnings,
         files,
     }
+}
+
+/// Applies a directive; file paths are resolved relative to the file they appear in.
+fn apply(config: &mut Config, d: &Directive, kitty_mod: &str) -> Result<Applied, String> {
+    if d.key == "background_image" && !matches!(d.value.as_str(), "" | "none") {
+        let dir = d.location.file.parent().unwrap_or(Path::new("/"));
+        let path = kitty_conf::resolve_path(&d.value, dir);
+        return config.apply(&d.key, &path.to_string_lossy(), kitty_mod);
+    }
+    config.apply(&d.key, &d.value, kitty_mod)
 }
 
 fn warning(d: &Directive, message: String) -> Warning {
@@ -270,6 +289,26 @@ mod tests {
         assert_eq!(
             loaded.config.keymap.lookup(mods, "n"),
             Some(super::super::keymap::Action::NewTerminal)
+        );
+    }
+
+    #[test]
+    fn background_image_is_relative_to_its_file() {
+        let read = fs(&[
+            (
+                "/cfg/fenstr/fenstr.conf",
+                "include themes/t.conf\nbackground_image wall.png\n",
+            ),
+            (
+                "/cfg/fenstr/themes/t.conf",
+                "background_image_layout scaled\n",
+            ),
+        ]);
+        let loaded = load_with(&paths(), &read);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(
+            loaded.config.background.image,
+            Some(PathBuf::from("/cfg/fenstr/wall.png"))
         );
     }
 }
