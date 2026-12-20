@@ -10,7 +10,7 @@ use alacritty_terminal::vte::ansi::Rgb;
 use gpui::prelude::*;
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, EventEmitter,
-    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, KeyBinding, KeyDownEvent,
+    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, KeyBinding, KeyDownEvent, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, PathBuilder, Pixels,
     Point, RenderImage, Rgba, ScrollEvent, ShapedLine, Size, StrikethroughStyle, Subscription,
     Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, font, point, px, quad,
@@ -20,6 +20,7 @@ use gpui::{
 use super::cursor::{CellPos, CursorAnimator, convex_hull};
 use super::glyphs::{self, Shape};
 use super::keys::{self, KeyInput, KeyModes};
+use super::mouse;
 use super::session::{
     CellStyle, CursorKind, GridSize, GridSnapshot, SelectionKind, SessionEvent, SnapCell,
     TerminalSession, ViewportPoint,
@@ -152,6 +153,10 @@ pub struct TerminalView {
     geometry: Rc<Cell<Option<Geometry>>>,
     /// A left-button drag selection is in progress.
     selecting: bool,
+    /// Button whose press was reported to the program (mouse reporting mode).
+    mouse_held: Option<mouse::Button>,
+    /// Cell of the last reported motion, so moves within a cell aren't repeated.
+    last_mouse_cell: Option<(usize, usize)>,
     /// Fractional wheel lines not yet applied.
     scroll_remainder: f32,
     _events: Task<()>,
@@ -194,6 +199,8 @@ impl TerminalView {
             metrics: None,
             geometry: Rc::new(Cell::new(None)),
             selecting: false,
+            mouse_held: None,
+            last_mouse_cell: None,
             scroll_remainder: 0.0,
             _events: task,
         }
@@ -329,7 +336,16 @@ impl TerminalView {
         let lines = lines as i32;
 
         let mode = self.session.mode();
-        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+        if self.reports_mouse(&event.modifiers) {
+            let button = if lines > 0 {
+                mouse::Button::WheelUp
+            } else {
+                mouse::Button::WheelDown
+            };
+            for _ in 0..lines.unsigned_abs() {
+                self.report_mouse(button, mouse::Kind::Press, event.position, &event.modifiers);
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             // Full-screen apps (less, man, vim) get arrow keys instead of scrollback.
             let modes = KeyModes {
                 app_cursor: mode.contains(TermMode::APP_CURSOR),
@@ -371,13 +387,111 @@ impl TerminalView {
         })
     }
 
+    fn mouse_modes(&self) -> mouse::Modes {
+        let mode = self.session.mode();
+        mouse::Modes {
+            click: mode.contains(TermMode::MOUSE_REPORT_CLICK),
+            drag: mode.contains(TermMode::MOUSE_DRAG),
+            motion: mode.contains(TermMode::MOUSE_MOTION),
+            sgr: mode.contains(TermMode::SGR_MOUSE),
+            utf8: mode.contains(TermMode::UTF8_MOUSE),
+        }
+    }
+
+    /// The program gets mouse events, unless Shift is held: Shift+click/drag/wheel
+    /// still select and scroll locally, as in other terminals.
+    fn reports_mouse(&self, modifiers: &Modifiers) -> bool {
+        !modifiers.shift && self.mouse_modes().any()
+    }
+
+    fn report_mouse(
+        &mut self,
+        button: mouse::Button,
+        kind: mouse::Kind,
+        position: Point<Pixels>,
+        modifiers: &Modifiers,
+    ) {
+        let modes = self.mouse_modes();
+        if !mouse::wanted(modes, kind, button) {
+            return;
+        }
+        let Some(at) = self.viewport_point(position) else {
+            return;
+        };
+        if kind == mouse::Kind::Motion && self.last_mouse_cell == Some((at.row, at.col)) {
+            return;
+        }
+        self.last_mouse_cell = Some((at.row, at.col));
+        let report = mouse::Report {
+            button,
+            kind,
+            col: at.col,
+            row: at.row,
+            shift: false,
+            alt: modifiers.alt,
+            ctrl: modifiers.control,
+        };
+        if let Some(bytes) = mouse::encode(report, modes) {
+            self.session.write(&bytes);
+        }
+    }
+
+    /// Reports a button press if the program wants it. Returns whether it did.
+    fn press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.focus_handle.focus(window, cx);
+        let Some(button) = mouse_button(event.button) else {
+            return false;
+        };
+        if !self.reports_mouse(&event.modifiers) {
+            return false;
+        }
+        self.session.clear_selection();
+        self.mouse_held = Some(button);
+        self.report_mouse(button, mouse::Kind::Press, event.position, &event.modifiers);
+        cx.notify();
+        true
+    }
+
+    fn on_button_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let button = mouse_button(event.button);
+        if button.is_some() && self.mouse_held == button {
+            self.mouse_held = None;
+            if let Some(button) = button {
+                self.report_mouse(
+                    button,
+                    mouse::Kind::Release,
+                    event.position,
+                    &event.modifiers,
+                );
+            }
+        } else if event.button == MouseButton::Left {
+            self.finish_selection(cx);
+        }
+    }
+
+    fn on_right_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.press(event, window, cx);
+    }
+
     fn on_left_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_handle.focus(window, cx);
+        if self.press(event, window, cx) {
+            return;
+        }
         let Some(at) = self.viewport_point(event.position) else {
             return;
         };
@@ -396,7 +510,19 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+        if !self.selecting {
+            if self.mouse_held.is_some() || self.reports_mouse(&event.modifiers) {
+                let button = self.mouse_held.unwrap_or(mouse::Button::None);
+                self.report_mouse(
+                    button,
+                    mouse::Kind::Motion,
+                    event.position,
+                    &event.modifiers,
+                );
+            }
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
             return;
         }
         if let Some(at) = self.viewport_point(event.position) {
@@ -419,11 +545,27 @@ impl TerminalView {
         }
     }
 
-    fn on_middle_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_handle.focus(window, cx);
+    fn on_middle_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.press(event, window, cx) {
+            return;
+        }
         if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
             self.paste_text(&text, cx);
         }
+    }
+}
+
+fn mouse_button(button: MouseButton) -> Option<mouse::Button> {
+    match button {
+        MouseButton::Left => Some(mouse::Button::Left),
+        MouseButton::Middle => Some(mouse::Button::Middle),
+        MouseButton::Right => Some(mouse::Button::Right),
+        _ => None,
     }
 }
 
@@ -582,14 +724,31 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_selection(cx)),
+                cx.listener(|this, e: &MouseUpEvent, _, cx| this.on_button_up(e, cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_selection(cx)),
+                cx.listener(|this, e: &MouseUpEvent, _, cx| this.on_button_up(e, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, e: &MouseUpEvent, _, cx| this.on_button_up(e, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, e: &MouseUpEvent, _, cx| this.on_button_up(e, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseUpEvent, _, cx| this.on_button_up(e, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseUpEvent, _, cx| this.on_button_up(e, cx)),
             )
             .child(
                 div()
