@@ -3,10 +3,11 @@
 mod state;
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, Focusable, KeyBinding, SharedString, Subscription, Window, actions, div,
+    App, Context, Entity, Focusable, KeyDownEvent, SharedString, Subscription, Task, Window, div,
     px,
 };
 use gpui_component::button::{Button, ButtonVariants};
@@ -14,6 +15,11 @@ use gpui_component::notification::Notification;
 use gpui_component::{IconName, Sizable, TitleBar, WindowExt};
 
 use crate::config::Config;
+use crate::config::keymap::{Action, Mods};
+use crate::config::kitty_conf::Warning;
+use crate::config::load::{self, ConfigPaths, Loaded};
+use crate::config::model::{BUNDLED_FONT_FAMILY, MAX_FONT_SIZE, MIN_FONT_SIZE};
+use crate::config::watch::ConfigWatcher;
 use crate::sidebar::{self, SidebarEntry};
 use crate::terminal::pty::ShellCommand;
 use crate::terminal::session::{GridSize, SessionError, SessionOptions, TerminalSession};
@@ -22,21 +28,10 @@ use state::TerminalList;
 
 const APP_NAME: &str = "Fenstr";
 const CONTEXT: &str = "Workspace";
-
-actions!(
-    fenstr,
-    [NewTerminal, CloseTerminal, NextTerminal, PrevTerminal]
-);
-
-/// Default shortcuts (configurable with `map` in M3).
-pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("ctrl-shift-t", NewTerminal, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-w", CloseTerminal, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-right", NextTerminal, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-left", PrevTerminal, Some(CONTEXT)),
-    ]);
-}
+/// Editors often write a file in several steps; wait for them to finish.
+const RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
+/// Problems listed in the notification (all of them go to the log).
+const MAX_WARNINGS_SHOWN: usize = 3;
 
 /// Starts a shell with the configured options. Its real size is set on first paint.
 pub fn spawn_session(config: &Config) -> Result<TerminalSession, SessionError> {
@@ -51,7 +46,30 @@ pub fn spawn_session(config: &Config) -> Result<TerminalSession, SessionError> {
             cell_height: 16,
         },
         scrollback_lines: config.scrollback_lines,
+        cursor_shape: config.cursor_shape,
         palette: config.palette.clone(),
+    })
+}
+
+/// Falls back to the bundled font if the configured one isn't installed.
+pub fn check_font(config: &mut Config, cx: &App) -> Option<Warning> {
+    if config.font_family == BUNDLED_FONT_FAMILY
+        || cx
+            .text_system()
+            .all_font_names()
+            .iter()
+            .any(|f| f == &config.font_family)
+    {
+        return None;
+    }
+    let message = format!(
+        "font `{}` is not installed, using {BUNDLED_FONT_FAMILY}",
+        config.font_family
+    );
+    config.font_family = BUNDLED_FONT_FAMILY.to_owned();
+    Some(Warning {
+        location: None,
+        message,
     })
 }
 
@@ -62,19 +80,33 @@ struct Entry {
 }
 
 pub struct FenstrApp {
+    /// Effective configuration: the loaded file plus runtime font size changes.
     config: Rc<Config>,
+    /// `font_size` from the config files, to keep runtime +/- across reloads.
+    file_font_size: f32,
+    paths: Option<ConfigPaths>,
+    watcher: Option<ConfigWatcher>,
+    reload_tx: async_channel::Sender<()>,
     terminals: TerminalList<Entry>,
     /// Name shown for a terminal until its shell sets a title.
     default_title: SharedString,
+    _reload_task: Task<()>,
 }
 
 impl FenstrApp {
+    /// `loaded` must already have gone through [`check_font`].
     pub fn new(
-        config: Config,
+        loaded: Loaded,
+        paths: Option<ConfigPaths>,
         first: TerminalSession,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Loaded {
+            config,
+            warnings,
+            files,
+        } = loaded;
         let config = Rc::new(config);
         let shell = ShellCommand::user_shell(config.shell.as_deref()).program;
         let default_title: SharedString = shell
@@ -84,14 +116,167 @@ impl FenstrApp {
             .to_owned()
             .into();
         let first = Self::make_entry(&config, first, default_title.clone(), window, cx);
-        let this = Self {
+
+        // Capacity 1: further changes while a reload is pending are merged into it.
+        let (reload_tx, reload_rx) = async_channel::bounded::<()>(1);
+        let reload_task = cx.spawn_in(window, async move |this, cx| {
+            while reload_rx.recv().await.is_ok() {
+                cx.background_executor().timer(RELOAD_DEBOUNCE).await;
+                while reload_rx.try_recv().is_ok() {}
+                let result = this.update_in(cx, |this, window, cx| this.reload(window, cx));
+                if result.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut this = Self {
+            file_font_size: config.font_size,
             config,
+            paths,
+            watcher: None,
+            reload_tx,
             terminals: TerminalList::new(first),
             default_title,
+            _reload_task: reload_task,
         };
+        this.watch(&files);
+        // Notifications live in gpui-component's Root, which wraps this view and only
+        // exists once the window is built: report startup problems after the first frame.
+        cx.on_next_frame(window, move |this, window, cx| {
+            this.report_warnings(&warnings, window, cx);
+        });
         this.focus_active(window, cx);
         this.sync_window_title(window);
         this
+    }
+
+    fn watch(&mut self, files: &[std::path::PathBuf]) {
+        // Drop the old watcher first so directories are not watched twice.
+        self.watcher = None;
+        match ConfigWatcher::new(files, self.reload_tx.clone()) {
+            Ok(w) => self.watcher = Some(w),
+            Err(e) => tracing::warn!("config hot reload disabled: {e}"),
+        }
+    }
+
+    fn report_warnings(&self, warnings: &[Warning], window: &mut Window, cx: &mut App) {
+        if warnings.is_empty() {
+            return;
+        }
+        for w in warnings {
+            tracing::warn!("config: {w}");
+        }
+        let mut message: Vec<String> = warnings
+            .iter()
+            .take(MAX_WARNINGS_SHOWN)
+            .map(ToString::to_string)
+            .collect();
+        if warnings.len() > MAX_WARNINGS_SHOWN {
+            message.push(format!(
+                "… and {} more (run with FENSTR_LOG=warn to see all)",
+                warnings.len() - MAX_WARNINGS_SHOWN
+            ));
+        }
+        let title = match warnings.len() {
+            1 => "1 problem in the configuration".to_owned(),
+            n => format!("{n} problems in the configuration"),
+        };
+        window.push_notification(
+            Notification::warning(message.join("\n"))
+                .title(title)
+                .autohide(false),
+            cx,
+        );
+    }
+
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(paths) = self.paths.clone() else {
+            return;
+        };
+        let mut loaded = load::load(&paths);
+        if let Some(w) = check_font(&mut loaded.config, cx) {
+            loaded.warnings.push(w);
+        }
+        tracing::info!("configuration reloaded");
+
+        // Keep a runtime font size change, relative to the new file value.
+        let delta = self.config.font_size - self.file_font_size;
+        self.file_font_size = loaded.config.font_size;
+        loaded.config.font_size =
+            (loaded.config.font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+
+        self.config = Rc::new(loaded.config);
+        self.apply_config_to_terminals(cx);
+        self.watch(&loaded.files);
+        self.report_warnings(&loaded.warnings, window, cx);
+        cx.notify();
+    }
+
+    fn apply_config_to_terminals(&self, cx: &mut Context<Self>) {
+        for entry in self.terminals.iter() {
+            entry
+                .view
+                .update(cx, |view, cx| view.apply_config(&self.config, cx));
+        }
+    }
+
+    fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let size = (self.config.font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if size != self.config.font_size {
+            Rc::make_mut(&mut self.config).font_size = size;
+            self.apply_config_to_terminals(cx);
+        }
+    }
+
+    fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::NewTerminal => self.new_terminal(window, cx),
+            Action::CloseTerminal => {
+                let index = self.terminals.active_index();
+                self.close_terminal(index, window, cx);
+            }
+            Action::NextTerminal => {
+                self.terminals.activate_next();
+                self.after_switch(window, cx);
+            }
+            Action::PrevTerminal => {
+                self.terminals.activate_prev();
+                self.after_switch(window, cx);
+            }
+            Action::Copy => {
+                if let Some(entry) = self.terminals.active() {
+                    entry.view.update(cx, |view, cx| view.copy(cx));
+                }
+            }
+            Action::Paste => {
+                if let Some(entry) = self.terminals.active() {
+                    entry.view.update(cx, |view, cx| view.paste(cx));
+                }
+            }
+            Action::FontIncrease => self.change_font_size(1.0, cx),
+            Action::FontDecrease => self.change_font_size(-1.0, cx),
+        }
+    }
+
+    /// Runs Fenstr shortcuts before the terminal sees the key.
+    fn on_key_capture(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let mods = Mods {
+            ctrl: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+            super_: ks.modifiers.platform,
+        };
+        if let Some(action) = self.config.keymap.lookup(mods, &ks.key) {
+            cx.stop_propagation();
+            self.run_action(action, window, cx);
+        }
     }
 
     fn make_entry(
@@ -227,21 +412,7 @@ impl Render for FenstrApp {
             .size_full()
             .flex()
             .flex_col()
-            .on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
-                this.new_terminal(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseTerminal, window, cx| {
-                let index = this.terminals.active_index();
-                this.close_terminal(index, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &NextTerminal, window, cx| {
-                this.terminals.activate_next();
-                this.after_switch(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &PrevTerminal, window, cx| {
-                this.terminals.activate_prev();
-                this.after_switch(window, cx);
-            }))
+            .capture_key_down(cx.listener(Self::on_key_capture))
             .child(
                 TitleBar::new().child(
                     div()

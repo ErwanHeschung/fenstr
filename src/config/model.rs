@@ -1,21 +1,94 @@
-//! Typed configuration with built-in defaults. M1 only carries what the terminal needs;
-//! M3 adds the kitty.conf parser, the embedded `default.conf` and hot reload.
+//! Typed configuration with built-in defaults, and interpretation of directives.
 
+use alacritty_terminal::vte::ansi::CursorShape;
+
+use super::keymap::{DEFAULT_KITTY_MOD, Keymap};
 use super::theme::Palette;
 
 /// Family name of the bundled font (`assets/fonts/`).
 pub const BUNDLED_FONT_FAMILY: &str = "JetBrainsMono Nerd Font Mono";
 
-#[derive(Debug, Clone)]
+pub const MIN_FONT_SIZE: f32 = 4.0;
+pub const MAX_FONT_SIZE: f32 = 72.0;
+
+/// Keys from later milestones: accepted so documented settings never warn, but not
+/// applied yet.
+const NOT_YET_IMPLEMENTED: &[&str] = &[
+    "background_opacity",
+    "background_image",
+    "background_image_layout",
+    "background_image_opacity",
+    "background_tint",
+    "window_border_width",
+    "window_border_radius",
+    "active_border_color",
+    "inactive_border_color",
+    "confirm_os_window_close",
+    "cursor_animation",
+    "cursor_animation_speed",
+    "cursor_trail",
+    "smooth_scroll",
+    "restore_on_startup",
+    "restore_auto",
+    "use_starship",
+    "starship_config",
+    "thumbnail_fps",
+    "notify_desktop",
+];
+
+/// kitty-only keys that appear in kitty theme files; silently ignored so themes load
+/// unchanged.
+fn is_kitty_theme_key(key: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "url_color",
+        "bell_border_color",
+        "visual_bell_color",
+        "wayland_titlebar_color",
+        "macos_titlebar_color",
+        "tab_bar_background",
+        "tab_bar_margin_color",
+    ];
+    EXACT.contains(&key)
+        || key.starts_with("active_tab_")
+        || key.starts_with("inactive_tab_")
+        || key.starts_with("mark1_")
+        || key.starts_with("mark2_")
+        || key.starts_with("mark3_")
+}
+
+/// Space around the terminal grid, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Padding {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl Padding {
+    pub const fn uniform(v: f32) -> Self {
+        Self {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub font_family: String,
     pub font_size: f32,
-    pub window_padding_width: f32,
+    pub palette: Palette,
+    pub cursor_shape: CursorShape,
+    pub window_padding: Padding,
     pub scrollback_lines: usize,
     /// `None` = user's `$SHELL`, fallback `/bin/bash`.
     pub shell: Option<String>,
-    pub palette: Palette,
+    pub copy_on_select: bool,
     pub sidebar_width: f32,
+    pub keymap: Keymap,
 }
 
 impl Default for Config {
@@ -23,11 +96,273 @@ impl Default for Config {
         Self {
             font_family: BUNDLED_FONT_FAMILY.to_owned(),
             font_size: 12.0,
-            window_padding_width: 8.0,
+            palette: Palette::default(),
+            cursor_shape: CursorShape::Block,
+            window_padding: Padding::uniform(8.0),
             scrollback_lines: 10_000,
             shell: None,
-            palette: Palette::default(),
+            copy_on_select: false,
             sidebar_width: 220.0,
+            keymap: Keymap::default(),
         }
+    }
+}
+
+/// What applying a directive did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Applied {
+    Set,
+    /// Known key whose feature isn't implemented yet.
+    NotYetImplemented,
+    /// kitty-only key (themes, kitty.conf import): skipped on purpose.
+    Ignored,
+    Unknown,
+}
+
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "y" | "true" | "on" | "1" => Ok(true),
+        "no" | "n" | "false" | "off" | "0" => Ok(false),
+        _ => Err(format!("expected yes or no, got `{value}`")),
+    }
+}
+
+fn parse_f32(value: &str, min: f32, max: f32) -> Result<f32, String> {
+    let v: f32 = value
+        .trim_end_matches("pt")
+        .trim_end_matches("px")
+        .parse()
+        .map_err(|_| format!("expected a number, got `{value}`"))?;
+    if v.is_finite() && (min..=max).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{value} is out of range ({min}–{max})"))
+    }
+}
+
+/// kitty `window_padding_width`: 1 to 4 values (top/right/bottom/left like CSS).
+fn parse_padding(value: &str) -> Result<Padding, String> {
+    let nums = value
+        .split_whitespace()
+        .map(|v| parse_f32(v, 0.0, 200.0))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(match nums.as_slice() {
+        [a] => Padding::uniform(*a),
+        [v, h] => Padding {
+            top: *v,
+            right: *h,
+            bottom: *v,
+            left: *h,
+        },
+        [t, h, b] => Padding {
+            top: *t,
+            right: *h,
+            bottom: *b,
+            left: *h,
+        },
+        [t, r, b, l] => Padding {
+            top: *t,
+            right: *r,
+            bottom: *b,
+            left: *l,
+        },
+        _ => return Err("expected 1 to 4 numbers".into()),
+    })
+}
+
+/// kitty ≥ 0.36 allows `font_family family="Name" style=…`; older files use the bare name.
+fn parse_font_family(value: &str) -> Result<String, String> {
+    let name = match value.strip_prefix("family=") {
+        Some(rest) => match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => rest[1..]
+                .split(q)
+                .next()
+                .ok_or_else(|| format!("unterminated quote in `{value}`"))?,
+            _ => rest.split_whitespace().next().unwrap_or(""),
+        },
+        None => value,
+    };
+    let name = name.trim();
+    if name.is_empty() || name == "monospace" || name == "auto" {
+        // kitty's "use the default" spellings.
+        Ok(BUNDLED_FONT_FAMILY.to_owned())
+    } else {
+        Ok(name.to_owned())
+    }
+}
+
+impl Config {
+    /// Applies one setting. Errors describe an invalid value; the setting is left as is.
+    pub fn apply(&mut self, key: &str, value: &str, kitty_mod: &str) -> Result<Applied, String> {
+        match key {
+            "font_family" => self.font_family = parse_font_family(value)?,
+            "font_size" => self.font_size = parse_f32(value, MIN_FONT_SIZE, MAX_FONT_SIZE)?,
+            "cursor_shape" => {
+                self.cursor_shape = match value {
+                    "block" => CursorShape::Block,
+                    "beam" => CursorShape::Beam,
+                    "underline" => CursorShape::Underline,
+                    _ => return Err(format!("expected block, beam or underline, got `{value}`")),
+                }
+            }
+            "window_padding_width" => self.window_padding = parse_padding(value)?,
+            "scrollback_lines" => {
+                self.scrollback_lines = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("expected a whole number, got `{value}`"))?
+                    .min(1_000_000);
+            }
+            "shell" => {
+                self.shell = match value {
+                    "" | "." => None,
+                    v => Some(v.to_owned()),
+                }
+            }
+            // kitty also accepts `clipboard` or a buffer name; anything but `no` copies.
+            "copy_on_select" => {
+                self.copy_on_select = match value {
+                    "clipboard" => true,
+                    v => parse_bool(v).unwrap_or(true),
+                }
+            }
+            "sidebar_width" => self.sidebar_width = parse_f32(value, 80.0, 800.0)?,
+            "map" => self.keymap.add_map(value, kitty_mod)?,
+            "clear_all_shortcuts" => {
+                if parse_bool(value)? {
+                    self.keymap = Keymap::empty();
+                }
+            }
+            // Consumed by the loader before directives are applied.
+            "kitty_mod" | "import_kitty_config" => {}
+            _ => {
+                if self.palette.set(key, value)? {
+                    return Ok(Applied::Set);
+                }
+                if NOT_YET_IMPLEMENTED.contains(&key) {
+                    return Ok(Applied::NotYetImplemented);
+                }
+                if is_kitty_theme_key(key) {
+                    return Ok(Applied::Ignored);
+                }
+                return Ok(Applied::Unknown);
+            }
+        }
+        Ok(Applied::Set)
+    }
+}
+
+/// Validates a `kitty_mod` value.
+pub fn parse_kitty_mod(value: &str) -> Result<String, String> {
+    super::keymap::KeyCombo::parse(&format!("{value}+a"), DEFAULT_KITTY_MOD)?;
+    Ok(value.to_owned())
+}
+
+pub fn parse_import_flag(value: &str) -> Result<bool, String> {
+    parse_bool(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(c: &mut Config, key: &str, value: &str) -> Result<Applied, String> {
+        c.apply(key, value, DEFAULT_KITTY_MOD)
+    }
+
+    #[test]
+    fn applies_known_keys() {
+        let mut c = Config::default();
+        assert_eq!(apply(&mut c, "font_size", "13.5"), Ok(Applied::Set));
+        assert_eq!(apply(&mut c, "cursor_shape", "beam"), Ok(Applied::Set));
+        assert_eq!(apply(&mut c, "scrollback_lines", "20000"), Ok(Applied::Set));
+        assert_eq!(
+            apply(&mut c, "copy_on_select", "clipboard"),
+            Ok(Applied::Set)
+        );
+        assert_eq!(apply(&mut c, "shell", "/usr/bin/fish"), Ok(Applied::Set));
+        assert_eq!(c.font_size, 13.5);
+        assert_eq!(c.cursor_shape, CursorShape::Beam);
+        assert_eq!(c.scrollback_lines, 20_000);
+        assert!(c.copy_on_select);
+        assert_eq!(c.shell.as_deref(), Some("/usr/bin/fish"));
+    }
+
+    #[test]
+    fn rejects_bad_values_without_changing_anything() {
+        let mut c = Config::default();
+        assert!(apply(&mut c, "font_size", "huge").is_err());
+        assert!(apply(&mut c, "font_size", "500").is_err());
+        assert!(apply(&mut c, "cursor_shape", "triangle").is_err());
+        assert!(apply(&mut c, "foreground", "blue-ish").is_err());
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn classifies_other_keys() {
+        let mut c = Config::default();
+        assert_eq!(
+            apply(&mut c, "background_opacity", "0.8"),
+            Ok(Applied::NotYetImplemented)
+        );
+        assert_eq!(
+            apply(&mut c, "active_tab_foreground", "#000000"),
+            Ok(Applied::Ignored)
+        );
+        assert_eq!(
+            apply(&mut c, "mark2_background", "#000000"),
+            Ok(Applied::Ignored)
+        );
+        assert_eq!(apply(&mut c, "no_such_key", "1"), Ok(Applied::Unknown));
+    }
+
+    #[test]
+    fn padding_follows_kitty_semantics() {
+        assert_eq!(parse_padding("8"), Ok(Padding::uniform(8.0)));
+        assert_eq!(
+            parse_padding("12 14"),
+            Ok(Padding {
+                top: 12.0,
+                right: 14.0,
+                bottom: 12.0,
+                left: 14.0
+            })
+        );
+        assert_eq!(
+            parse_padding("1 2 3 4"),
+            Ok(Padding {
+                top: 1.0,
+                right: 2.0,
+                bottom: 3.0,
+                left: 4.0
+            })
+        );
+        assert!(parse_padding("1 2 3 4 5").is_err());
+    }
+
+    #[test]
+    fn font_family_accepts_new_kitty_syntax() {
+        assert_eq!(
+            parse_font_family(r#"family="JetBrainsMono Nerd Font Mono""#),
+            Ok("JetBrainsMono Nerd Font Mono".into())
+        );
+        assert_eq!(
+            parse_font_family("family='Fira Code' style=Retina"),
+            Ok("Fira Code".into())
+        );
+        assert_eq!(parse_font_family("Iosevka Term"), Ok("Iosevka Term".into()));
+        assert_eq!(
+            parse_font_family("monospace"),
+            Ok(BUNDLED_FONT_FAMILY.into())
+        );
+    }
+
+    #[test]
+    fn clear_all_shortcuts_empties_keymap() {
+        let mut c = Config::default();
+        assert_eq!(
+            apply(&mut c, "clear_all_shortcuts", "yes"),
+            Ok(Applied::Set)
+        );
+        assert_eq!(c.keymap, Keymap::empty());
     }
 }

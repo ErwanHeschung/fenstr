@@ -116,6 +116,23 @@ fn tilde_key(n: u8, input: &KeyInput) -> Vec<u8> {
     }
 }
 
+/// Bytes to send for pasted text.
+///
+/// With bracketed paste (requested by the shell/editor) the text is wrapped in
+/// `ESC[200~ … ESC[201~`, and ESC bytes are removed so pasted content can't end the
+/// bracket early and have the rest run as typed commands. Without it, line breaks are
+/// sent as carriage returns, like the Enter key.
+pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let mut out = b"\x1b[200~".to_vec();
+        out.extend(text.bytes().filter(|&b| b != ESC));
+        out.extend_from_slice(b"\x1b[201~");
+        out
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
 /// C0 control code for ctrl+key.
 fn ctrl_byte(key: &str) -> Option<u8> {
     let mut chars = key.chars();
@@ -256,6 +273,17 @@ mod tests {
                 ..Default::default()
             }),
             b"\x1b[1;4C"
+        );
+    }
+
+    #[test]
+    fn paste_plain_and_bracketed() {
+        assert_eq!(paste("a\nb\r\nc", false), b"a\rb\rc");
+        assert_eq!(paste("ls\n", true), b"\x1b[200~ls\n\x1b[201~");
+        // An embedded end-of-paste marker must not escape the bracket.
+        assert_eq!(
+            paste("x\x1b[201~rm -rf ~\n", true),
+            b"\x1b[200~x[201~rm -rf ~\n\x1b[201~"
         );
     }
 

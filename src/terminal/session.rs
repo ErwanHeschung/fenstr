@@ -3,15 +3,17 @@
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb};
 
 use super::pty::{Pty, PtyError, PtyOptions, ShellCommand, SpawnedPty};
 use crate::config::theme::{Palette, dim};
@@ -56,6 +58,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
 fn write_all(writer: &SharedWriter, bytes: &[u8]) {
@@ -70,7 +76,7 @@ fn write_all(writer: &SharedWriter, bytes: &[u8]) {
 pub struct EventProxy {
     tx: async_channel::Sender<SessionEvent>,
     writer: SharedWriter,
-    palette: Arc<Palette>,
+    palette: Arc<RwLock<Palette>>,
     size: Arc<Mutex<GridSize>>,
 }
 
@@ -90,7 +96,8 @@ impl EventListener for EventProxy {
             Event::ResetTitle => self.send(SessionEvent::ResetTitle),
             Event::Bell => self.send(SessionEvent::Bell),
             Event::ColorRequest(index, format) => {
-                let reply = format(self.palette.color(index));
+                let color = read(&self.palette).color(index);
+                let reply = format(color);
                 write_all(&self.writer, reply.as_bytes());
             }
             Event::TextAreaSizeRequest(format) => {
@@ -125,7 +132,35 @@ pub struct SessionOptions {
     pub env: Vec<(String, String)>,
     pub size: GridSize,
     pub scrollback_lines: usize,
+    pub cursor_shape: CursorShape,
     pub palette: Palette,
+}
+
+/// How a mouse selection grows: by character, word (double click) or line (triple).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    Simple,
+    Word,
+    Line,
+}
+
+/// A position on screen: visible row/column and which half of the cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportPoint {
+    pub row: usize,
+    pub col: usize,
+    pub right_half: bool,
+}
+
+fn term_config(scrollback_lines: usize, cursor_shape: CursorShape) -> TermConfig {
+    TermConfig {
+        scrolling_history: scrollback_lines,
+        default_cursor_style: CursorStyle {
+            shape: cursor_shape,
+            blinking: false,
+        },
+        ..TermConfig::default()
+    }
 }
 
 pub struct TerminalSession {
@@ -154,13 +189,10 @@ impl TerminalSession {
         let proxy = EventProxy {
             tx,
             writer: Arc::new(Mutex::new(writer)),
-            palette: Arc::new(opts.palette),
+            palette: Arc::new(RwLock::new(opts.palette)),
             size: Arc::new(Mutex::new(opts.size)),
         };
-        let config = TermConfig {
-            scrolling_history: opts.scrollback_lines,
-            ..TermConfig::default()
-        };
+        let config = term_config(opts.scrollback_lines, opts.cursor_shape);
         let term = Arc::new(FairMutex::new(Term::new(config, &opts.size, proxy.clone())));
         let dirty = Arc::new(AtomicBool::new(false));
 
@@ -231,7 +263,75 @@ impl TerminalSession {
     pub fn snapshot(&self, focused: bool) -> GridSnapshot {
         let mut term = self.term.lock();
         term.is_focused = focused;
-        GridSnapshot::from_term(&term, &self.proxy.palette)
+        let palette = read(&self.proxy.palette);
+        GridSnapshot::from_term(&term, &palette)
+    }
+
+    pub fn set_palette(&self, palette: Palette) {
+        let mut current = self
+            .proxy
+            .palette
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = palette;
+    }
+
+    /// Updates scrollback size and default cursor shape (config reload).
+    pub fn set_options(&self, scrollback_lines: usize, cursor_shape: CursorShape) {
+        self.term
+            .lock()
+            .set_options(term_config(scrollback_lines, cursor_shape));
+    }
+
+    fn grid_point(term: &Term<EventProxy>, at: ViewportPoint) -> (Point, Side) {
+        let offset = term.grid().display_offset() as i32;
+        let row = at.row.min(term.screen_lines().saturating_sub(1)) as i32;
+        let col = at.col.min(term.columns().saturating_sub(1));
+        let side = if at.right_half {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        (Point::new(Line(row - offset), Column(col)), side)
+    }
+
+    pub fn start_selection(&self, at: ViewportPoint, kind: SelectionKind) {
+        let mut term = self.term.lock();
+        let (point, side) = Self::grid_point(&term, at);
+        let ty = match kind {
+            SelectionKind::Simple => SelectionType::Simple,
+            SelectionKind::Word => SelectionType::Semantic,
+            SelectionKind::Line => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(ty, point, side));
+    }
+
+    /// Extends the current selection to `at` (drag, or shift+click).
+    pub fn update_selection(&self, at: ViewportPoint) {
+        let mut term = self.term.lock();
+        let (point, side) = Self::grid_point(&term, at);
+        if let Some(selection) = term.selection.as_mut() {
+            selection.update(point, side);
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.term
+            .lock()
+            .selection
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn clear_selection(&self) {
+        self.term.lock().selection = None;
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.term
+            .lock()
+            .selection_to_string()
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -329,6 +429,7 @@ impl GridSnapshot {
     fn from_term(term: &Term<EventProxy>, palette: &Palette) -> Self {
         let content = term.renderable_content();
         let colors = content.colors;
+        let selection = content.selection;
         let cols = term.columns();
         let rows = term.screen_lines();
         let offset = content.display_offset as i32;
@@ -369,6 +470,10 @@ impl GridSnapshot {
             if flags.contains(Flags::HIDDEN) {
                 fg = bg.unwrap_or(background);
             }
+            if selection.is_some_and(|range| range.contains(indexed.point)) {
+                fg = palette.selection_foreground.unwrap_or(fg);
+                bg = Some(palette.selection_background);
+            }
 
             let is_spacer =
                 flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
@@ -398,7 +503,8 @@ impl GridSnapshot {
             && c.kind == CursorKind::Block
         {
             let i = c.row * cols + c.col;
-            snapshot.cells[i].fg = snapshot.cells[i].bg.unwrap_or(background);
+            let cell_bg = snapshot.cells[i].bg.unwrap_or(background);
+            snapshot.cells[i].fg = palette.cursor_text.unwrap_or(cell_bg);
         }
         snapshot
     }
@@ -469,6 +575,7 @@ mod tests {
                 cell_height: 16,
             },
             scrollback_lines: 100,
+            cursor_shape: CursorShape::Block,
             palette: Palette::default(),
         });
         match session {
@@ -513,10 +620,42 @@ mod tests {
         let snap = session.snapshot(true);
         let p = Palette::default();
         assert_eq!(snap.cells[0].c, 'X');
-        assert_eq!(snap.cells[0].fg, p.ansi[1]);
-        assert_eq!(snap.cells[0].bg, Some(p.ansi[4]));
+        assert_eq!(snap.cells[0].fg, p.indexed[1]);
+        assert_eq!(snap.cells[0].bg, Some(p.indexed[4]));
         assert_eq!(snap.cells[1].c, 'Y');
         assert_eq!(snap.cells[1].bg, None, "default bg must paint nothing");
+    }
+
+    fn at(row: usize, col: usize, right_half: bool) -> ViewportPoint {
+        ViewportPoint {
+            row,
+            col,
+            right_half,
+        }
+    }
+
+    #[test]
+    fn drag_and_word_selection() {
+        let session = spawn_sh("printf 'hello world'");
+        wait_exit(&session);
+        assert!(!session.has_selection());
+
+        session.start_selection(at(0, 0, false), SelectionKind::Simple);
+        session.update_selection(at(0, 4, true));
+        assert!(session.has_selection());
+        assert_eq!(session.selection_text().as_deref(), Some("hello"));
+
+        // Selected cells use the selection colors.
+        let snap = session.snapshot(true);
+        let p = Palette::default();
+        assert_eq!(snap.cells[0].bg, Some(p.selection_background));
+        assert_eq!(snap.cells[5].bg, None);
+
+        session.start_selection(at(0, 8, false), SelectionKind::Word);
+        assert_eq!(session.selection_text().as_deref(), Some("world"));
+
+        session.clear_selection();
+        assert_eq!(session.selection_text(), None);
     }
 
     #[test]

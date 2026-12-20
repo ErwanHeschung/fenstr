@@ -4,6 +4,7 @@ mod sidebar;
 mod terminal;
 
 use std::borrow::Cow;
+use std::process::ExitCode;
 
 use anyhow::Context as _;
 use gpui::prelude::*;
@@ -12,7 +13,8 @@ use gpui_component::theme::{Theme, ThemeMode};
 use gpui_component::{Root, TitleBar};
 
 use crate::app::FenstrApp;
-use crate::config::Config;
+use crate::config::load::{self, ConfigPaths, Loaded};
+use crate::config::model::BUNDLED_FONT_FAMILY;
 
 const BUNDLED_FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"),
@@ -21,6 +23,18 @@ const BUNDLED_FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-BoldItalic.ttf"),
 ];
 
+const USAGE: &str = "\
+Usage: fenstr [COMMAND]
+
+Commands:
+  (none)        Open a terminal window
+  config init   Write the commented default configuration to
+                $XDG_CONFIG_HOME/fenstr/fenstr.conf (never overwrites)
+  config path   Print the configuration file path
+
+Environment:
+  FENSTR_LOG    Log filter, e.g. debug or fenstr=debug,warn";
+
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_env("FENSTR_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
@@ -28,20 +42,32 @@ fn init_tracing() {
 }
 
 fn start(cx: &mut App) -> anyhow::Result<()> {
-    let config = Config::default();
-
     cx.text_system()
         .add_fonts(BUNDLED_FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
         .context("registering bundled fonts")?;
     gpui_component::init(cx);
     Theme::change(ThemeMode::Dark, None, cx);
     // Widgets that use the theme's monospace font get the bundled one too.
-    Theme::global_mut(cx).mono_font_family = config.font_family.clone().into();
+    Theme::global_mut(cx).mono_font_family = BUNDLED_FONT_FAMILY.into();
     terminal::view::init(cx);
 
-    app::init(cx);
+    let paths = ConfigPaths::detect();
+    let mut loaded = match &paths {
+        Some(p) => load::load(p),
+        None => {
+            tracing::warn!("no home directory: using the built-in configuration");
+            Loaded {
+                config: Default::default(),
+                warnings: Vec::new(),
+                files: Vec::new(),
+            }
+        }
+    };
+    if let Some(w) = app::check_font(&mut loaded.config, cx) {
+        loaded.warnings.push(w);
+    }
 
-    let session = app::spawn_session(&config).context("starting the shell")?;
+    let session = app::spawn_session(&loaded.config).context("starting the shell")?;
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -55,7 +81,7 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
         ..TitleBar::window_options()
     };
     let window = cx.open_window(options, move |window, cx| {
-        let app = cx.new(|cx| FenstrApp::new(config, session, window, cx));
+        let app = cx.new(|cx| FenstrApp::new(loaded, paths, session, window, cx));
         cx.new(|cx| Root::new(app, window, cx))
     });
     cx.spawn(async move |cx| {
@@ -68,8 +94,7 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn main() {
-    init_tracing();
+fn run_app() {
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
         .run(|cx: &mut App| {
@@ -79,4 +104,61 @@ fn main() {
                 cx.quit();
             }
         });
+}
+
+enum ConfigCommand {
+    Init,
+    Path,
+}
+
+fn config_command(command: ConfigCommand) -> ExitCode {
+    let Some(paths) = ConfigPaths::detect() else {
+        eprintln!("fenstr: cannot determine the configuration directory");
+        return ExitCode::FAILURE;
+    };
+    match command {
+        ConfigCommand::Path => {
+            println!("{}", paths.config_file.display());
+            ExitCode::SUCCESS
+        }
+        ConfigCommand::Init => match load::init_config_file(&paths) {
+            Ok(path) => {
+                println!("Wrote {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                eprintln!(
+                    "fenstr: {} already exists, not overwriting it",
+                    paths.config_file.display()
+                );
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("fenstr: cannot write {}: {e}", paths.config_file.display());
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn main() -> ExitCode {
+    init_tracing();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] => {
+            run_app();
+            ExitCode::SUCCESS
+        }
+        ["config", "init"] => config_command(ConfigCommand::Init),
+        ["config", "path"] => config_command(ConfigCommand::Path),
+        ["-h" | "--help" | "help"] => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
 }

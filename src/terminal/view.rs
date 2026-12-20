@@ -1,22 +1,26 @@
 //! Full-size terminal view: paints a [`GridSnapshot`] and forwards input to the session.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::Rgb;
 use gpui::prelude::*;
 use gpui::{
-    App, BorderStyle, Bounds, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
-    FontWeight, Hsla, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, NoAction, Pixels,
-    Point, Rgba, ScrollEvent, ShapedLine, StrikethroughStyle, Task, TextAlign, TextRun,
-    UnderlineStyle, Window, canvas, div, fill, font, point, px, quad, size, transparent_black,
+    App, BorderStyle, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font,
+    FontStyle, FontWeight, Hsla, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point, Rgba, ScrollEvent, ShapedLine,
+    StrikethroughStyle, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, font,
+    point, px, quad, size, transparent_black,
 };
 
 use super::keys::{self, KeyInput, KeyModes};
 use super::session::{
-    CellStyle, CursorKind, GridSize, GridSnapshot, SessionEvent, SnapCell, TerminalSession,
+    CellStyle, CursorKind, GridSize, GridSnapshot, SelectionKind, SessionEvent, SnapCell,
+    TerminalSession, ViewportPoint,
 };
 use crate::config::Config;
+use crate::config::model::Padding;
 
 const CONTEXT: &str = "Terminal";
 
@@ -46,14 +50,27 @@ struct CellMetrics {
     height: Pixels,
 }
 
+/// Where the grid was last painted, to map mouse positions to cells.
+#[derive(Debug, Clone, Copy)]
+struct Geometry {
+    origin: Point<Pixels>,
+    metrics: CellMetrics,
+    cols: usize,
+    rows: usize,
+}
+
 pub struct TerminalView {
     session: Rc<TerminalSession>,
     focus_handle: FocusHandle,
     font: Font,
     font_size: Pixels,
-    padding: Pixels,
+    padding: Padding,
     background: Hsla,
+    copy_on_select: bool,
     metrics: Option<CellMetrics>,
+    geometry: Rc<Cell<Option<Geometry>>>,
+    /// A left-button drag selection is in progress.
+    selecting: bool,
     /// Fractional wheel lines not yet applied.
     scroll_remainder: f32,
     _events: Task<()>,
@@ -90,12 +107,29 @@ impl TerminalView {
             focus_handle: cx.focus_handle(),
             font: font(config.font_family.clone()),
             font_size: px(config.font_size),
-            padding: px(config.window_padding_width),
+            padding: config.window_padding,
             background: hsla(config.palette.background),
+            copy_on_select: config.copy_on_select,
             metrics: None,
+            geometry: Rc::new(Cell::new(None)),
+            selecting: false,
             scroll_remainder: 0.0,
             _events: task,
         }
+    }
+
+    /// Applies a (re)loaded configuration to this terminal.
+    pub fn apply_config(&mut self, config: &Config, cx: &mut Context<Self>) {
+        self.font = font(config.font_family.clone());
+        self.font_size = px(config.font_size);
+        self.padding = config.window_padding;
+        self.background = hsla(config.palette.background);
+        self.copy_on_select = config.copy_on_select;
+        self.metrics = None;
+        self.session.set_palette(config.palette.clone());
+        self.session
+            .set_options(config.scrollback_lines, config.cursor_shape);
+        cx.notify();
     }
 
     fn handle_session_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
@@ -135,6 +169,33 @@ impl TerminalView {
         m
     }
 
+    /// Copies the selection to the clipboard. Returns whether there was one.
+    pub fn copy(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.session.selection_text() {
+            Some(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste_text(&text, cx);
+        }
+    }
+
+    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self.session.mode().contains(TermMode::BRACKETED_PASTE);
+        self.session.scroll_to_bottom();
+        self.session.write(&keys::paste(text, bracketed));
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         // Super/Logo combinations belong to the desktop.
@@ -154,6 +215,7 @@ impl TerminalView {
             app_cursor: self.session.mode().contains(TermMode::APP_CURSOR),
         };
         if let Some(bytes) = keys::encode(&input, modes) {
+            self.session.clear_selection();
             self.session.scroll_to_bottom();
             self.session.write(&bytes);
             cx.stop_propagation();
@@ -190,6 +252,74 @@ impl TerminalView {
             cx.notify();
         }
     }
+
+    /// Cell under a window position, clamped to the grid.
+    fn viewport_point(&self, position: Point<Pixels>) -> Option<ViewportPoint> {
+        let g = self.geometry.get()?;
+        let x = (position.x - g.origin.x) / g.metrics.width;
+        let y = (position.y - g.origin.y) / g.metrics.height;
+        let clamp = |v: f32, len: usize| (v.floor().max(0.0) as usize).min(len.saturating_sub(1));
+        Some(ViewportPoint {
+            row: clamp(y, g.rows),
+            col: clamp(x, g.cols),
+            right_half: x >= 0.0 && x.fract() >= 0.5,
+        })
+    }
+
+    fn on_left_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        let Some(at) = self.viewport_point(event.position) else {
+            return;
+        };
+        if event.modifiers.shift && event.click_count == 1 && self.session.has_selection() {
+            self.session.update_selection(at);
+        } else {
+            let kind = match event.click_count {
+                0 | 1 => SelectionKind::Simple,
+                2 => SelectionKind::Word,
+                _ => SelectionKind::Line,
+            };
+            self.session.start_selection(at, kind);
+        }
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if let Some(at) = self.viewport_point(event.position) {
+            self.session.update_selection(at);
+            cx.notify();
+        }
+    }
+
+    /// End of a drag: selected text goes to the primary selection (and the clipboard
+    /// with `copy_on_select`).
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.selecting) {
+            return;
+        }
+        if let Some(text) = self.session.selection_text() {
+            cx.write_to_primary(ClipboardItem::new_string(text.clone()));
+            if self.copy_on_select {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        }
+    }
+
+    fn on_middle_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
+            self.paste_text(&text, cx);
+        }
+    }
 }
 
 impl Focusable for TerminalView {
@@ -210,6 +340,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = self.metrics(window, cx);
         let session = self.session.clone();
+        let geometry = self.geometry.clone();
         let focused = self.focus_handle.is_focused(window);
         let base_font = self.font.clone();
         let font_size = self.font_size;
@@ -223,11 +354,16 @@ impl Render for TerminalView {
             .bg(self.background)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
-            .on_mouse_down(
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.focus_handle.focus(window, cx);
-                }),
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_selection(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_selection(cx)),
             )
             .child(
                 canvas(
@@ -236,10 +372,20 @@ impl Render for TerminalView {
                         session.resize(grid);
                         let snapshot = session.snapshot(focused);
                         let lines = shape_rows(&snapshot, &base_font, font_size, metrics, window);
+                        let origin = point(
+                            bounds.origin.x + px(padding.left),
+                            bounds.origin.y + px(padding.top),
+                        );
+                        geometry.set(Some(Geometry {
+                            origin,
+                            metrics,
+                            cols: snapshot.cols,
+                            rows: snapshot.rows,
+                        }));
                         Prepared {
                             snapshot,
                             lines,
-                            origin: point(bounds.origin.x + padding, bounds.origin.y + padding),
+                            origin,
                             metrics,
                         }
                     },
@@ -250,11 +396,13 @@ impl Render for TerminalView {
     }
 }
 
-fn grid_size(bounds: Bounds<Pixels>, padding: Pixels, m: CellMetrics) -> GridSize {
+fn grid_size(bounds: Bounds<Pixels>, padding: Padding, m: CellMetrics) -> GridSize {
     let fit = |avail: Pixels, cell: Pixels| (avail / cell).floor().clamp(1.0, f32::from(u16::MAX));
+    let width = bounds.size.width - px(padding.left + padding.right);
+    let height = bounds.size.height - px(padding.top + padding.bottom);
     GridSize {
-        cols: fit(bounds.size.width - padding * 2.0, m.width).max(2.0) as u16,
-        rows: fit(bounds.size.height - padding * 2.0, m.height) as u16,
+        cols: fit(width, m.width).max(2.0) as u16,
+        rows: fit(height, m.height) as u16,
         cell_width: f32::from(m.width).round() as u16,
         cell_height: f32::from(m.height).round() as u16,
     }

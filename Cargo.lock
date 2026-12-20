@@ -1154,6 +1154,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "directories"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16f5094c54661b38d03bd7e50df373292118db60b585c08a411c6d840017fe7d"
+dependencies = [
+ "dirs-sys",
+]
+
+[[package]]
 name = "dirs"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1464,10 +1473,12 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-channel",
+ "directories",
  "gpui",
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "notify",
  "portable-pty",
  "thiserror 2.0.21",
  "tracing",
@@ -4799,7 +4810,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
