@@ -136,7 +136,12 @@ fn load_with(paths: &ConfigPaths, read: &dyn Fn(&Path) -> io::Result<String>) ->
 
 /// Applies a directive; file paths are resolved relative to the file they appear in.
 fn apply(config: &mut Config, d: &Directive, kitty_mod: &str) -> Result<Applied, String> {
-    if d.key == "background_image" && !matches!(d.value.as_str(), "" | "none") {
+    let is_path = match d.key.as_str() {
+        "background_image" => !matches!(d.value.as_str(), "" | "none"),
+        "starship_config" => !matches!(d.value.as_str(), "" | "builtin" | "user"),
+        _ => false,
+    };
+    if is_path {
         let dir = d.location.file.parent().unwrap_or(Path::new("/"));
         let path = kitty_conf::resolve_path(&d.value, dir);
         return config.apply(&d.key, &path.to_string_lossy(), kitty_mod);

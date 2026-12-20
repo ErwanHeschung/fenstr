@@ -6,6 +6,7 @@ use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
 
 use super::keymap::{DEFAULT_KITTY_MOD, Keymap};
 use super::theme::{Palette, hex, parse_color};
+use crate::shell::integration::{PromptOptions, StarshipConfig};
 
 /// Family name of the bundled font (`assets/fonts/`).
 pub const BUNDLED_FONT_FAMILY: &str = "JetBrainsMono Nerd Font Mono";
@@ -19,8 +20,6 @@ const NOT_YET_IMPLEMENTED: &[&str] = &[
     "confirm_os_window_close",
     "restore_on_startup",
     "restore_auto",
-    "use_starship",
-    "starship_config",
     "thumbnail_fps",
     "notify_desktop",
 ];
@@ -129,6 +128,7 @@ pub struct Config {
     /// `None` = user's `$SHELL`, fallback `/bin/bash`.
     pub shell: Option<String>,
     pub copy_on_select: bool,
+    pub prompt: PromptOptions,
     pub sidebar_width: f32,
     pub keymap: Keymap,
 }
@@ -164,6 +164,10 @@ impl Default for Config {
             scrollback_lines: 10_000,
             shell: None,
             copy_on_select: false,
+            prompt: PromptOptions {
+                use_starship: true,
+                starship_config: StarshipConfig::Builtin,
+            },
             sidebar_width: 220.0,
             keymap: Keymap::default(),
         }
@@ -343,6 +347,15 @@ impl Config {
                 self.copy_on_select = match value {
                     "clipboard" => true,
                     v => parse_bool(v).unwrap_or(true),
+                }
+            }
+            "use_starship" => self.prompt.use_starship = parse_bool(value)?,
+            // The loader has already made a path absolute.
+            "starship_config" => {
+                self.prompt.starship_config = match value {
+                    "" | "builtin" => StarshipConfig::Builtin,
+                    "user" => StarshipConfig::User,
+                    path => StarshipConfig::Path(PathBuf::from(path)),
                 }
             }
             "sidebar_width" => self.sidebar_width = parse_f32(value, 80.0, 800.0)?,

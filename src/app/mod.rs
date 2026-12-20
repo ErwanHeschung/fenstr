@@ -22,7 +22,9 @@ use crate::config::kitty_conf::Warning;
 use crate::config::load::{self, ConfigPaths, Loaded};
 use crate::config::model::{BUNDLED_FONT_FAMILY, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::config::watch::ConfigWatcher;
+use crate::shell::integration::{self, Integration};
 use crate::sidebar::{self, SidebarEntry};
+use crate::status::osc::ShellEvent;
 use crate::terminal::pty::ShellCommand;
 use crate::terminal::session::{GridSize, SessionError, SessionOptions, TerminalSession};
 use crate::terminal::view::{TerminalView, TerminalViewEvent};
@@ -36,11 +38,19 @@ const RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_WARNINGS_SHOWN: usize = 3;
 
 /// Starts a shell with the configured options. Its real size is set on first paint.
-pub fn spawn_session(config: &Config) -> Result<TerminalSession, SessionError> {
+pub fn spawn_session(
+    config: &Config,
+    integration: Option<&Integration>,
+) -> Result<TerminalSession, SessionError> {
+    let shell = ShellCommand::user_shell(config.shell.as_deref());
+    let (command, env) = integration::prepare(integration, shell, &config.prompt, |k| {
+        std::env::var(k).ok()
+    });
+    tracing::debug!(program = %command.program, args = ?command.args, "starting shell");
     TerminalSession::spawn(SessionOptions {
-        command: ShellCommand::user_shell(config.shell.as_deref()),
+        command,
         cwd: None,
-        env: Vec::new(),
+        env,
         size: GridSize {
             cols: 80,
             rows: 24,
@@ -75,6 +85,23 @@ pub fn check_font(config: &mut Config, cx: &App) -> Option<Warning> {
     })
 }
 
+fn log_shell_event(terminal: usize, event: &ShellEvent) {
+    match event {
+        ShellEvent::PromptStart => tracing::debug!(terminal, "prompt"),
+        ShellEvent::CommandStart => tracing::debug!(terminal, "command started"),
+        ShellEvent::CommandEnd { exit_code } => {
+            tracing::debug!(terminal, ?exit_code, "command finished");
+        }
+        ShellEvent::Cwd { host, path } => {
+            tracing::debug!(terminal, host, path = %path.display(), "cwd");
+        }
+        ShellEvent::CommandLine(line) => tracing::debug!(terminal, ?line, "command line"),
+        ShellEvent::Notification { title, body } => {
+            tracing::debug!(terminal, ?title, body, "notification");
+        }
+    }
+}
+
 struct Entry {
     view: Entity<TerminalView>,
     title: SharedString,
@@ -87,6 +114,8 @@ pub struct FenstrApp {
     /// `font_size` from the config files, to keep runtime +/- across reloads.
     file_font_size: f32,
     paths: Option<ConfigPaths>,
+    /// Shell rc files, when they could be written.
+    integration: Option<Integration>,
     watcher: Option<ConfigWatcher>,
     reload_tx: async_channel::Sender<()>,
     terminals: TerminalList<Entry>,
@@ -105,6 +134,7 @@ impl FenstrApp {
     pub fn new(
         loaded: Loaded,
         paths: Option<ConfigPaths>,
+        integration: Option<Integration>,
         first: TerminalSession,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -141,6 +171,7 @@ impl FenstrApp {
             file_font_size: config.font_size,
             config,
             paths,
+            integration,
             watcher: None,
             reload_tx,
             terminals: TerminalList::new(first),
@@ -365,7 +396,7 @@ impl FenstrApp {
     }
 
     fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match spawn_session(&self.config) {
+        match spawn_session(&self.config, self.integration.as_ref()) {
             Ok(session) => {
                 let entry = Self::make_entry(
                     &self.config,
@@ -454,6 +485,8 @@ impl FenstrApp {
                 }
                 cx.notify();
             }
+            // Recorded for now; the status badges (M6) and restore (M8) use them.
+            TerminalViewEvent::Shell(event) => log_shell_event(index, event),
             TerminalViewEvent::Exited => self.close_terminal(index, window, cx),
         }
     }

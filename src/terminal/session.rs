@@ -17,6 +17,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor,
 
 use super::pty::{Pty, PtyError, PtyOptions, ShellCommand, SpawnedPty};
 use crate::config::theme::{Palette, dim};
+use crate::status::osc::{OscScanner, ShellEvent};
 
 /// Size of the grid and of one cell in physical-ish pixels (used for pixel-size reports).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,8 @@ pub enum SessionEvent {
     Title(String),
     ResetTitle,
     Bell,
+    /// Shell integration or notification sequence (OSC 7/133/6973/9/99).
+    Shell(ShellEvent),
     /// The PTY closed: the shell exited.
     Exited,
 }
@@ -353,6 +356,7 @@ fn read_loop(
     dirty: &AtomicBool,
 ) {
     let mut parser: Processor = Processor::new();
+    let mut osc = OscScanner::default();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match reader.read(&mut buf) {
@@ -361,6 +365,9 @@ fn read_loop(
                 {
                     let mut term = term.lock();
                     parser.advance(&mut *term, &buf[..n]);
+                }
+                for event in osc.advance(&buf[..n]) {
+                    proxy.send(SessionEvent::Shell(event));
                 }
                 if !dirty.swap(true, Ordering::AcqRel) {
                     proxy.send(SessionEvent::Wakeup);

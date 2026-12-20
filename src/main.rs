@@ -1,6 +1,8 @@
 mod app;
 mod config;
+mod shell;
 mod sidebar;
+mod status;
 mod terminal;
 
 use std::borrow::Cow;
@@ -70,7 +72,22 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
         loaded.warnings.push(w);
     }
 
-    let session = app::spawn_session(&loaded.config).context("starting the shell")?;
+    let integration = match shell::integration::default_dir() {
+        Some(dir) => shell::integration::install(&dir)
+            .inspect_err(|e| {
+                loaded.warnings.push(config::kitty_conf::Warning {
+                    location: None,
+                    message: format!(
+                        "shell integration disabled: cannot write {}: {e}",
+                        dir.display()
+                    ),
+                });
+            })
+            .ok(),
+        None => None,
+    };
+    let session =
+        app::spawn_session(&loaded.config, integration.as_ref()).context("starting the shell")?;
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -84,7 +101,7 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
         ..TitleBar::window_options()
     };
     let window = cx.open_window(options, move |window, cx| {
-        let app = cx.new(|cx| FenstrApp::new(loaded, paths, session, window, cx));
+        let app = cx.new(|cx| FenstrApp::new(loaded, paths, integration, session, window, cx));
         cx.new(|cx| Root::new(app, window, cx))
     });
     cx.spawn(async move |cx| {

@@ -1,0 +1,146 @@
+# Fenstr's built-in prompt for starship (https://starship.rs).
+#
+# Fenstr uses this file unless fenstr.conf says otherwise:
+#   starship_config user              keep your own ~/.config/starship.toml
+#   starship_config ~/my/prompt.toml  use another file
+# Copy it to start your own: it is written to $XDG_DATA_HOME/fenstr/starship.toml.
+
+"$schema" = "https://starship.rs/config-schema.json"
+
+add_newline = true
+command_timeout = 1000
+palette = "catppuccin_mocha"
+
+# Rounded "pills": directory, git, then languages; a group only shows when one of
+# its modules has something to say.
+format = """
+$username$hostname\
+[](fg:blue)$directory[ ](bg:blue)[](fg:blue) \
+([](fg:mauve)$git_branch$git_state$git_status[ ](bg:mauve)[](fg:mauve) )\
+([](fg:peach)$nodejs$rust$python$golang$java$c$php$ruby$deno$bun[ ](bg:peach)[](fg:peach) )\
+$cmd_duration$status
+$character"""
+
+[username]
+format = "[$user]($style)[@](fg:overlay1)"
+style_user = "fg:green"
+style_root = "bold fg:red"
+
+[hostname]
+format = "[$hostname]($style) "
+style = "fg:green"
+
+[directory]
+format = "[ $path]($style)[$read_only]($read_only_style)"
+style = "bg:blue fg:crust"
+read_only = " 󰌾"
+read_only_style = "bg:blue fg:crust"
+truncation_length = 4
+truncation_symbol = "…/"
+home_symbol = "~"
+
+[git_branch]
+format = "[ $symbol$branch]($style)"
+symbol = " "
+style = "bg:mauve fg:crust"
+
+[git_state]
+format = "[ $state( $progress_current/$progress_total)]($style)"
+style = "bg:mauve fg:crust"
+
+[git_status]
+format = "[( $all_status$ahead_behind)]($style)"
+style = "bg:mauve fg:crust"
+
+[nodejs]
+format = "[ $symbol($version)]($style)"
+symbol = " "
+style = "bg:peach fg:crust"
+
+[rust]
+format = "[ $symbol($version)]($style)"
+symbol = " "
+style = "bg:peach fg:crust"
+
+[python]
+format = "[ $symbol($version)( $virtualenv)]($style)"
+symbol = " "
+style = "bg:peach fg:crust"
+
+[golang]
+format = "[ $symbol($version)]($style)"
+symbol = " "
+style = "bg:peach fg:crust"
+
+[java]
+format = "[ $symbol($version)]($style)"
+symbol = " "
+style = "bg:peach fg:crust"
+
+[c]
+format = "[ $symbol($version)]($style)"
+symbol = " "
+style = "bg:peach fg:crust"
+
+[php]
+format = "[ $symbol($version)]($style)"
+symbol = " "
+style = "bg:peach fg:crust"
+
+[ruby]
+format = "[ $symbol($version)]($style)"
+symbol = " "
+style = "bg:peach fg:crust"
+
+[deno]
+format = "[ $symbol($version)]($style)"
+symbol = "󰶭 "
+style = "bg:peach fg:crust"
+
+[bun]
+format = "[ $symbol($version)]($style)"
+symbol = "󰳓 "
+style = "bg:peach fg:crust"
+
+[cmd_duration]
+min_time = 2000
+format = "[󰔟 $duration]($style) "
+style = "fg:yellow"
+
+[status]
+disabled = false
+format = "[✘ $status]($style) "
+style = "fg:red"
+
+[character]
+success_symbol = "[❯](bold fg:green)"
+error_symbol = "[❯](bold fg:red)"
+vimcmd_symbol = "[❮](bold fg:green)"
+
+[palettes.catppuccin_mocha]
+rosewater = "#f5e0dc"
+flamingo = "#f2cdcd"
+pink = "#f5c2e7"
+mauve = "#cba6f7"
+red = "#f38ba8"
+maroon = "#eba0ac"
+peach = "#fab387"
+yellow = "#f9e2af"
+green = "#a6e3a1"
+teal = "#94e2d5"
+sky = "#89dceb"
+sapphire = "#74c7ec"
+blue = "#89b4fa"
+lavender = "#b4befe"
+text = "#cdd6f4"
+subtext1 = "#bac2de"
+subtext0 = "#a6adc8"
+overlay2 = "#9399b2"
+overlay1 = "#7f849c"
+overlay0 = "#6c7086"
+surface2 = "#585b70"
+surface1 = "#45475a"
+surface0 = "#313244"
+base = "#1e1e2e"
+mantle = "#181825"
+crust = "#11111b"

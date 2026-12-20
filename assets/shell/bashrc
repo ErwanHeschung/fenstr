@@ -1,0 +1,80 @@
+# Fenstr bash integration. Fenstr writes this file on start: edits are lost.
+#
+# Bash is started as `bash --rcfile <this file> -i`. It has already read
+# /etc/bash.bashrc; this file then reads ~/.bashrc like a normal interactive shell
+# and adds Fenstr's hooks. Your dotfiles are never modified.
+
+if [ -r "$HOME/.bashrc" ]; then
+    . "$HOME/.bashrc"
+fi
+
+if [ -z "${__fenstr_installed-}" ]; then
+__fenstr_installed=1
+
+# Fenstr's prompt config wins over one exported by ~/.bashrc.
+if [ -n "${FENSTR_STARSHIP_CONFIG-}" ]; then
+    export STARSHIP_CONFIG="$FENSTR_STARSHIP_CONFIG"
+fi
+if [ "${FENSTR_USE_STARSHIP-}" = 1 ] && [ -z "${STARSHIP_SHELL-}" ] &&
+    command -v starship >/dev/null 2>&1; then
+    eval "$(starship init bash)"
+fi
+unset FENSTR_STARSHIP_CONFIG FENSTR_USE_STARSHIP
+
+# Percent-encodes a path for OSC 7 (byte by byte, hence the C locale).
+__fenstr_urlencode() {
+    local LC_ALL=C s="$1" out="" c i
+    for ((i = 0; i < ${#s}; i++)); do
+        c=${s:i:1}
+        case "$c" in
+            [a-zA-Z0-9/._~-]) out+=$c ;;
+            *) printf -v c '%%%02X' "'$c"; out+=$c ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# Runs first in PROMPT_COMMAND: reports the finished command and the cwd, then
+# returns the command's status so later hooks (starship) still see it.
+__fenstr_precmd() {
+    local code=$?
+    if [ -n "${__fenstr_ran-}" ]; then
+        printf '\e]133;D;%s\a' "$code"
+        __fenstr_ran=
+    fi
+    if [ "$PWD" != "${__fenstr_pwd-}" ]; then
+        __fenstr_pwd=$PWD
+        __fenstr_pwd_url=$(__fenstr_urlencode "$PWD")
+    fi
+    printf '\e]7;file://%s%s\a' "${HOSTNAME-}" "$__fenstr_pwd_url"
+    printf '\e]133;A\a'
+    # History number the next command gets, if bash records it.
+    __fenstr_next=$HISTCMD
+    return "$code"
+}
+
+# Expanded in PS0 (in a subshell) just before a command runs: reports it, with
+# its command line when bash recorded it in history (so commands hidden with a
+# leading space are never sent).
+__fenstr_preexec() {
+    local h n line=""
+    h=$(HISTTIMEFORMAT= builtin history 1)
+    n=${h#"${h%%[![:space:]]*}"}
+    n=${n%%[!0-9]*}
+    if [ -n "$n" ] && [ "$n" = "${__fenstr_next-}" ]; then
+        line=${h#*[0-9]  }
+    fi
+    printf '\e]133;C\a'
+    printf '\e]6973;cmd=%s\a' "$(printf '%s' "$line" | base64 -w0)"
+}
+
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=(__fenstr_precmd "${PROMPT_COMMAND[@]}")
+else
+    PROMPT_COMMAND="__fenstr_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+fi
+# The array subscript is evaluated in the main shell, so it can set a flag that
+# the subshell of $(...) could not.
+PS0="${PS0-}"'${__fenstr_flag[__fenstr_ran=1]}$(__fenstr_preexec)'
+
+fi

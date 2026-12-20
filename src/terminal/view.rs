@@ -26,6 +26,7 @@ use super::session::{
 };
 use crate::config::Config;
 use crate::config::model::{Border, CursorMotion, ImageLayout, Padding};
+use crate::status::osc::ShellEvent;
 
 /// Space between the terminal border and the window edges.
 const FRAME_GAP: f32 = 4.0;
@@ -53,6 +54,7 @@ pub fn init(cx: &mut App) {
 
 pub enum TerminalViewEvent {
     TitleChanged(String),
+    Shell(ShellEvent),
     Exited,
 }
 
@@ -234,6 +236,7 @@ impl TerminalView {
             }
             // Visual/desktop bell comes with the status work (M6).
             SessionEvent::Bell => {}
+            SessionEvent::Shell(e) => cx.emit(TerminalViewEvent::Shell(e)),
             SessionEvent::Exited => cx.emit(TerminalViewEvent::Exited),
         }
     }

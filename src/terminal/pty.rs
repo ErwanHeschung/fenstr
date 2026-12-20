@@ -55,7 +55,14 @@ const STRIPPED_ENV: &[&str] = &[
     "TERM_PROGRAM_VERSION",
     "VTE_VERSION",
     "WINDOWID",
+    // Set by starship init in a parent shell; would make our rc skip `starship init`.
+    "STARSHIP_SHELL",
+    "STARSHIP_SESSION_KEY",
 ];
+
+/// Prefix of variables Fenstr sets for its own rc files (stale when Fenstr is
+/// started from inside Fenstr).
+const FENSTR_ENV_PREFIX: &str = "FENSTR_";
 
 /// A running child process attached to a PTY master.
 pub struct Pty {
@@ -88,6 +95,11 @@ impl Pty {
         cmd.args(&opts.command.args);
         for key in STRIPPED_ENV {
             cmd.env_remove(key);
+        }
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with(FENSTR_ENV_PREFIX) {
+                cmd.env_remove(key);
+            }
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
