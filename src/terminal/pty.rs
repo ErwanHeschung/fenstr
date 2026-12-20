@@ -1,0 +1,153 @@
+//! PTY spawning and control. No GPUI types here.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+#[derive(Debug, thiserror::Error)]
+pub enum PtyError {
+    #[error("could not open a pty: {0}")]
+    Open(String),
+    #[error("could not spawn `{program}`: {reason}")]
+    Spawn { program: String, reason: String },
+    #[error("pty I/O setup failed: {0}")]
+    Io(String),
+}
+
+/// Program + arguments to run in the PTY.
+#[derive(Debug, Clone)]
+pub struct ShellCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl ShellCommand {
+    /// The user's `$SHELL`, falling back to `/bin/bash`.
+    pub fn user_shell(configured: Option<&str>) -> Self {
+        let program = configured
+            .map(str::to_owned)
+            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "/bin/bash".to_owned());
+        Self {
+            program,
+            args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PtyOptions {
+    pub command: ShellCommand,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Environment variables inherited from a parent terminal that would mislead programs
+/// running inside Fenstr.
+const STRIPPED_ENV: &[&str] = &[
+    "KITTY_WINDOW_ID",
+    "KITTY_PID",
+    "KITTY_INSTALLATION_DIR",
+    "KITTY_PUBLIC_KEY",
+    "TERM_PROGRAM_VERSION",
+    "VTE_VERSION",
+    "WINDOWID",
+];
+
+/// A running child process attached to a PTY master.
+pub struct Pty {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+/// Result of [`Pty::spawn`]: the PTY plus its I/O ends.
+pub struct SpawnedPty {
+    pub pty: Pty,
+    /// Blocking reader for the child's output.
+    pub reader: Box<dyn Read + Send>,
+    /// Writer for the child's input.
+    pub writer: Box<dyn Write + Send>,
+}
+
+impl Pty {
+    pub fn spawn(opts: &PtyOptions) -> Result<SpawnedPty, PtyError> {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: opts.rows.max(1),
+                cols: opts.cols.max(1),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Open(format!("{e:#}")))?;
+
+        let mut cmd = CommandBuilder::new(&opts.command.program);
+        cmd.args(&opts.command.args);
+        for key in STRIPPED_ENV {
+            cmd.env_remove(key);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "fenstr");
+        for (k, v) in &opts.env {
+            cmd.env(k, v);
+        }
+        let cwd = opts
+            .cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .filter(|p| p.is_dir());
+        if let Some(cwd) = cwd {
+            cmd.cwd(cwd);
+        }
+
+        let child = pair.slave.spawn_command(cmd).map_err(|e| PtyError::Spawn {
+            program: opts.command.program.clone(),
+            reason: format!("{e:#}"),
+        })?;
+        // The child holds its own handle to the slave; ours must go so that reads on the
+        // master return EOF/EIO once the child exits.
+        drop(pair.slave);
+
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| PtyError::Io(format!("{e:#}")))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| PtyError::Io(format!("{e:#}")))?;
+
+        Ok(SpawnedPty {
+            pty: Self {
+                master: pair.master,
+                child,
+            },
+            reader,
+            writer,
+        })
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
+        let size = PtySize {
+            rows: rows.max(1),
+            cols: cols.max(1),
+            pixel_width: cols.saturating_mul(cell_width),
+            pixel_height: rows.saturating_mul(cell_height),
+        };
+        if let Err(e) = self.master.resize(size) {
+            tracing::warn!("pty resize failed: {e:#}");
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}

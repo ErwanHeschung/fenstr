@@ -1,0 +1,535 @@
+//! A terminal session: PTY + alacritty `Term` + reader thread. No GPUI types, so it can
+//! be driven headless (see tests).
+
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+
+use super::pty::{Pty, PtyError, PtyOptions, ShellCommand, SpawnedPty};
+use crate::config::theme::{Palette, dim};
+
+/// Size of the grid and of one cell in physical-ish pixels (used for pixel-size reports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+
+    fn screen_lines(&self) -> usize {
+        usize::from(self.rows.max(1))
+    }
+
+    fn columns(&self) -> usize {
+        usize::from(self.cols.max(1))
+    }
+}
+
+/// Events from the session to whoever displays it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// New output was processed; the grid needs a repaint. Coalesced: at most one is
+    /// pending until [`TerminalSession::clear_dirty`] is called.
+    Wakeup,
+    Title(String),
+    ResetTitle,
+    Bell,
+    /// The PTY closed: the shell exited.
+    Exited,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+fn write_all(writer: &SharedWriter, bytes: &[u8]) {
+    let mut w = lock(writer);
+    if let Err(e) = w.write_all(bytes).and_then(|()| w.flush()) {
+        tracing::debug!("pty write failed: {e}");
+    }
+}
+
+/// Receives events from alacritty's `Term` (called while the term lock is held).
+#[derive(Clone)]
+pub struct EventProxy {
+    tx: async_channel::Sender<SessionEvent>,
+    writer: SharedWriter,
+    palette: Arc<Palette>,
+    size: Arc<Mutex<GridSize>>,
+}
+
+impl EventProxy {
+    fn send(&self, event: SessionEvent) {
+        // Only fails when the receiver is gone, i.e. nobody is displaying the session.
+        let _ = self.tx.try_send(event);
+    }
+}
+
+impl EventListener for EventProxy {
+    fn send_event(&self, event: Event) {
+        match event {
+            // Replies to device/status queries (DA, DSR, …).
+            Event::PtyWrite(text) => write_all(&self.writer, text.as_bytes()),
+            Event::Title(title) => self.send(SessionEvent::Title(title)),
+            Event::ResetTitle => self.send(SessionEvent::ResetTitle),
+            Event::Bell => self.send(SessionEvent::Bell),
+            Event::ColorRequest(index, format) => {
+                let reply = format(self.palette.color(index));
+                write_all(&self.writer, reply.as_bytes());
+            }
+            Event::TextAreaSizeRequest(format) => {
+                let s = *lock(&self.size);
+                let reply = format(WindowSize {
+                    num_lines: s.rows,
+                    num_cols: s.cols,
+                    cell_width: s.cell_width,
+                    cell_height: s.cell_height,
+                });
+                write_all(&self.writer, reply.as_bytes());
+            }
+            Event::ClipboardStore(..) | Event::ClipboardLoad(..) => {
+                tracing::debug!("OSC 52 clipboard request ignored (not supported yet)");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error(transparent)]
+    Pty(#[from] PtyError),
+    #[error("could not start the pty reader thread: {0}")]
+    Thread(#[from] std::io::Error),
+}
+
+pub struct SessionOptions {
+    pub command: ShellCommand,
+    pub cwd: Option<std::path::PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub size: GridSize,
+    pub scrollback_lines: usize,
+    pub palette: Palette,
+}
+
+pub struct TerminalSession {
+    term: Arc<FairMutex<Term<EventProxy>>>,
+    proxy: EventProxy,
+    pty: Pty,
+    events: async_channel::Receiver<SessionEvent>,
+    dirty: Arc<AtomicBool>,
+}
+
+impl TerminalSession {
+    pub fn spawn(opts: SessionOptions) -> Result<Self, SessionError> {
+        let SpawnedPty {
+            pty,
+            reader,
+            writer,
+        } = Pty::spawn(&PtyOptions {
+            command: opts.command,
+            cwd: opts.cwd,
+            env: opts.env,
+            cols: opts.size.cols,
+            rows: opts.size.rows,
+        })?;
+
+        let (tx, events) = async_channel::unbounded();
+        let proxy = EventProxy {
+            tx,
+            writer: Arc::new(Mutex::new(writer)),
+            palette: Arc::new(opts.palette),
+            size: Arc::new(Mutex::new(opts.size)),
+        };
+        let config = TermConfig {
+            scrolling_history: opts.scrollback_lines,
+            ..TermConfig::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &opts.size, proxy.clone())));
+        let dirty = Arc::new(AtomicBool::new(false));
+
+        std::thread::Builder::new()
+            .name("fenstr-pty-reader".into())
+            .spawn({
+                let term = term.clone();
+                let proxy = proxy.clone();
+                let dirty = dirty.clone();
+                move || read_loop(reader, &term, &proxy, &dirty)
+            })?;
+
+        Ok(Self {
+            term,
+            proxy,
+            pty,
+            events,
+            dirty,
+        })
+    }
+
+    pub fn events(&self) -> async_channel::Receiver<SessionEvent> {
+        self.events.clone()
+    }
+
+    /// Acknowledge a [`SessionEvent::Wakeup`]; the next output sends a new one.
+    pub fn clear_dirty(&self) {
+        self.dirty.store(false, Ordering::Release);
+    }
+
+    pub fn write(&self, bytes: &[u8]) {
+        write_all(&self.proxy.writer, bytes);
+    }
+
+    /// Resizes grid and PTY. No-op if the size is unchanged.
+    pub fn resize(&self, size: GridSize) {
+        {
+            let mut current = lock(&self.proxy.size);
+            if *current == size {
+                return;
+            }
+            *current = size;
+        }
+        tracing::debug!(cols = size.cols, rows = size.rows, "resize");
+        self.term.lock().resize(size);
+        self.pty
+            .resize(size.cols, size.rows, size.cell_width, size.cell_height);
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    /// Scrolls the viewport through history; positive = up (older output).
+    pub fn scroll(&self, lines: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(lines));
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        let mut term = self.term.lock();
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+        }
+    }
+
+    /// Copies what is visible on screen, with colors resolved, so rendering can happen
+    /// without holding the terminal lock.
+    pub fn snapshot(&self, focused: bool) -> GridSnapshot {
+        let mut term = self.term.lock();
+        term.is_focused = focused;
+        GridSnapshot::from_term(&term, &self.proxy.palette)
+    }
+}
+
+fn read_loop(
+    mut reader: Box<dyn Read + Send>,
+    term: &FairMutex<Term<EventProxy>>,
+    proxy: &EventProxy,
+    dirty: &AtomicBool,
+) {
+    let mut parser: Processor = Processor::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                {
+                    let mut term = term.lock();
+                    parser.advance(&mut *term, &buf[..n]);
+                }
+                if !dirty.swap(true, Ordering::AcqRel) {
+                    proxy.send(SessionEvent::Wakeup);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // EIO is what Linux returns once the child side of the PTY is closed.
+            Err(e) => {
+                tracing::debug!("pty read ended: {e}");
+                break;
+            }
+        }
+    }
+    proxy.send(SessionEvent::Exited);
+}
+
+/// Text attributes that affect shaping/decoration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CellStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapCell {
+    pub c: char,
+    /// Combining characters attached to `c`.
+    pub zerowidth: Option<Box<[char]>>,
+    pub fg: Rgb,
+    /// `None` = default background: paint nothing (lets the window background show).
+    pub bg: Option<Rgb>,
+    pub style: CellStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorKind {
+    Block,
+    HollowBlock,
+    Beam,
+    Underline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorSnap {
+    pub row: usize,
+    pub col: usize,
+    pub kind: CursorKind,
+    pub color: Rgb,
+    /// Cursor sits on a double-width character.
+    pub wide: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GridSnapshot {
+    pub cols: usize,
+    pub rows: usize,
+    /// Row-major, `rows * cols` cells.
+    pub cells: Vec<SnapCell>,
+    pub cursor: Option<CursorSnap>,
+}
+
+fn resolve(color: Color, colors: &Colors, palette: &Palette) -> Rgb {
+    match color {
+        Color::Spec(rgb) => rgb,
+        Color::Named(named) => {
+            colors[named as usize].unwrap_or_else(|| palette.color(named as usize))
+        }
+        Color::Indexed(i) => {
+            colors[usize::from(i)].unwrap_or_else(|| palette.color(usize::from(i)))
+        }
+    }
+}
+
+impl GridSnapshot {
+    fn from_term(term: &Term<EventProxy>, palette: &Palette) -> Self {
+        let content = term.renderable_content();
+        let colors = content.colors;
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let offset = content.display_offset as i32;
+
+        let foreground = resolve(Color::Named(NamedColor::Foreground), colors, palette);
+        let background = resolve(Color::Named(NamedColor::Background), colors, palette);
+        let blank = SnapCell {
+            c: ' ',
+            zerowidth: None,
+            fg: foreground,
+            bg: None,
+            style: CellStyle::default(),
+        };
+        let mut cells = vec![blank; rows * cols];
+
+        for indexed in content.display_iter {
+            let row = indexed.point.line.0 + offset;
+            let col = indexed.point.column.0;
+            if row < 0 || row as usize >= rows || col >= cols {
+                continue;
+            }
+            let cell = indexed.cell;
+            let flags = cell.flags;
+
+            let mut fg = resolve(cell.fg, colors, palette);
+            let mut bg = match cell.bg {
+                Color::Named(NamedColor::Background) => None,
+                other => Some(resolve(other, colors, palette)),
+            };
+            if flags.contains(Flags::INVERSE) {
+                let old_fg = fg;
+                fg = bg.unwrap_or(background);
+                bg = Some(old_fg);
+            }
+            if flags.contains(Flags::DIM) {
+                fg = dim(fg);
+            }
+            if flags.contains(Flags::HIDDEN) {
+                fg = bg.unwrap_or(background);
+            }
+
+            let is_spacer =
+                flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            cells[row as usize * cols + col] = SnapCell {
+                c: if is_spacer { ' ' } else { cell.c },
+                zerowidth: cell.zerowidth().map(Box::from),
+                fg,
+                bg,
+                style: CellStyle {
+                    bold: flags.contains(Flags::BOLD),
+                    italic: flags.contains(Flags::ITALIC),
+                    underline: flags.intersects(Flags::ALL_UNDERLINES),
+                    strikeout: flags.contains(Flags::STRIKEOUT),
+                },
+            };
+        }
+
+        let cursor = Self::cursor(term, &content.cursor, offset, rows, cols, colors, palette);
+        let mut snapshot = Self {
+            cols,
+            rows,
+            cells,
+            cursor,
+        };
+        // Text under a solid block cursor is drawn in the background color.
+        if let Some(c) = snapshot.cursor
+            && c.kind == CursorKind::Block
+        {
+            let i = c.row * cols + c.col;
+            snapshot.cells[i].fg = snapshot.cells[i].bg.unwrap_or(background);
+        }
+        snapshot
+    }
+
+    fn cursor(
+        term: &Term<EventProxy>,
+        cursor: &alacritty_terminal::term::RenderableCursor,
+        offset: i32,
+        rows: usize,
+        cols: usize,
+        colors: &Colors,
+        palette: &Palette,
+    ) -> Option<CursorSnap> {
+        let row = cursor.point.line.0 + offset;
+        let col = cursor.point.column.0;
+        if row < 0 || row as usize >= rows || col >= cols {
+            return None;
+        }
+        let kind = match cursor.shape {
+            CursorShape::Hidden => return None,
+            _ if !term.is_focused => CursorKind::HollowBlock,
+            CursorShape::Block => CursorKind::Block,
+            CursorShape::HollowBlock => CursorKind::HollowBlock,
+            CursorShape::Beam => CursorKind::Beam,
+            CursorShape::Underline => CursorKind::Underline,
+        };
+        let wide = term.grid()[cursor.point].flags.contains(Flags::WIDE_CHAR);
+        Some(CursorSnap {
+            row: row as usize,
+            col,
+            kind,
+            color: resolve(Color::Named(NamedColor::Cursor), colors, palette),
+            wide,
+        })
+    }
+
+    /// Visible text, one line per row, trailing spaces trimmed.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        self.cells
+            .chunks(self.cols.max(1))
+            .map(|row| {
+                let line: String = row.iter().map(|c| c.c).collect();
+                line.trim_end().to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn spawn_sh(script: &str) -> TerminalSession {
+        let session = TerminalSession::spawn(SessionOptions {
+            command: ShellCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            },
+            cwd: None,
+            env: Vec::new(),
+            size: GridSize {
+                cols: 40,
+                rows: 5,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            scrollback_lines: 100,
+            palette: Palette::default(),
+        });
+        match session {
+            Ok(s) => s,
+            Err(e) => panic!("spawn failed: {e}"),
+        }
+    }
+
+    /// Waits for the shell to exit, failing after a timeout.
+    fn wait_exit(session: &TerminalSession) {
+        let events = session.events();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.try_recv() {
+                Ok(SessionEvent::Exited) => return,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("shell did not exit in time");
+    }
+
+    #[test]
+    fn output_reaches_the_grid() {
+        let session = spawn_sh("printf hello");
+        wait_exit(&session);
+        let snap = session.snapshot(true);
+        assert_eq!(snap.rows, 5);
+        assert_eq!(snap.cols, 40);
+        assert!(
+            snap.text().starts_with("hello"),
+            "grid was: {:?}",
+            snap.text()
+        );
+    }
+
+    #[test]
+    fn sgr_colors_are_resolved() {
+        // Red foreground on explicit blue background, then default colors.
+        let session = spawn_sh(r"printf '\033[31;44mX\033[0mY'");
+        wait_exit(&session);
+        let snap = session.snapshot(true);
+        let p = Palette::default();
+        assert_eq!(snap.cells[0].c, 'X');
+        assert_eq!(snap.cells[0].fg, p.ansi[1]);
+        assert_eq!(snap.cells[0].bg, Some(p.ansi[4]));
+        assert_eq!(snap.cells[1].c, 'Y');
+        assert_eq!(snap.cells[1].bg, None, "default bg must paint nothing");
+    }
+
+    #[test]
+    fn resize_updates_grid() {
+        let session = spawn_sh("sleep 0.2");
+        session.resize(GridSize {
+            cols: 20,
+            rows: 3,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        let snap = session.snapshot(true);
+        assert_eq!((snap.cols, snap.rows), (20, 3));
+        wait_exit(&session);
+    }
+}

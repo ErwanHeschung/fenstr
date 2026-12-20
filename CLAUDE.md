@@ -38,7 +38,7 @@ Binary name: `fenstr`. Crate name: `fenstr`.
 
 | Concern | Choice |
 |---|---|
-| UI | `gpui` 0.3 + `gpui_platform` 0.3 (boot with `gpui_platform::application()`) + `gpui-component` 1.0 (title bar, window border, sidebar widgets) |
+| UI | `gpui` 0.3 + `gpui_platform` 0.3 (boot with `gpui_platform::application()`; **must enable features `wayland`, `x11`**, otherwise GPUI silently runs headless and no window appears) + `gpui-component` 1.0 (title bar, window border, sidebar widgets) |
 | Terminal engine | `alacritty_terminal` 0.26 (VT parsing, grid, scrollback, selection) |
 | Terminal view | Our own renderer (grid → `canvas`). `gpui-terminal` was evaluated and rejected: it targets gpui 0.2 / alacritty 0.25 |
 | OSC 7/133/9/99 | alacritty only handles titles: run a second `alacritty_terminal::vte::Parser` over the same bytes with our own `osc_dispatch` |
