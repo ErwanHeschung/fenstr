@@ -278,7 +278,15 @@ impl TerminalSession {
         let mut term = self.term.lock();
         term.is_focused = focused;
         let palette = read(&self.proxy.palette);
-        GridSnapshot::from_term(&term, &palette, margin)
+        GridSnapshot::from_term(&term, &palette, margin, false)
+    }
+
+    /// The live screen, wherever the view is scrolled to (for thumbnails). Leaves the
+    /// focus state alone.
+    pub fn live_snapshot(&self) -> GridSnapshot {
+        let term = self.term.lock();
+        let palette = read(&self.proxy.palette);
+        GridSnapshot::from_term(&term, &palette, 0, true)
     }
 
     pub fn set_palette(&self, palette: Palette) {
@@ -424,7 +432,7 @@ pub struct CursorSnap {
     pub wide: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GridSnapshot {
     pub cols: usize,
     /// Screen rows.
@@ -436,6 +444,8 @@ pub struct GridSnapshot {
     pub cells: Vec<SnapCell>,
     /// Row and column are screen coordinates.
     pub cursor: Option<CursorSnap>,
+    /// Default background color.
+    pub background: Rgb,
 }
 
 fn resolve(color: Color, colors: &Colors, palette: &Palette) -> Rgb {
@@ -451,13 +461,18 @@ fn resolve(color: Color, colors: &Colors, palette: &Palette) -> Rgb {
 }
 
 impl GridSnapshot {
-    fn from_term(term: &Term<EventProxy>, palette: &Palette, margin: usize) -> Self {
+    /// `live`: the bottom of the terminal, not the part the view is scrolled to.
+    fn from_term(term: &Term<EventProxy>, palette: &Palette, margin: usize, live: bool) -> Self {
         let content = term.renderable_content();
         let colors = content.colors;
         let selection = content.selection;
         let cols = term.columns();
         let rows = term.screen_lines();
-        let offset = content.display_offset as i32;
+        let offset = if live {
+            0
+        } else {
+            content.display_offset as i32
+        };
         let grid = term.grid();
         let oldest = -(grid.history_size() as i32);
 
@@ -535,6 +550,7 @@ impl GridSnapshot {
             margin,
             cells,
             cursor,
+            background,
         }
     }
 
@@ -679,6 +695,8 @@ mod tests {
         assert!(snap.row(-2).is_none() && snap.row(7).is_none());
         // Scrolling stops at the end of history.
         assert_eq!(session.scroll(100), 2);
+        // Thumbnails show the live screen, wherever the view is scrolled to.
+        assert_eq!(session.live_snapshot().text().trim_end(), "l5\nl6\nl7\nl8");
     }
 
     #[test]

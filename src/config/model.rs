@@ -20,7 +20,6 @@ const NOT_YET_IMPLEMENTED: &[&str] = &[
     "confirm_os_window_close",
     "restore_on_startup",
     "restore_auto",
-    "thumbnail_fps",
 ];
 
 /// kitty-only keys that appear in kitty theme files; silently ignored so themes load
@@ -131,6 +130,8 @@ pub struct Config {
     /// Desktop notification when a terminal you aren't looking at needs you.
     pub notify_desktop: bool,
     pub sidebar_width: f32,
+    /// Most refreshes per second of a sidebar thumbnail.
+    pub thumbnail_fps: u32,
     pub keymap: Keymap,
 }
 
@@ -171,6 +172,7 @@ impl Default for Config {
             },
             notify_desktop: true,
             sidebar_width: 220.0,
+            thumbnail_fps: 10,
             keymap: Keymap::default(),
         }
     }
@@ -362,6 +364,7 @@ impl Config {
                 }
             }
             "sidebar_width" => self.sidebar_width = parse_f32(value, 80.0, 800.0)?,
+            "thumbnail_fps" => self.thumbnail_fps = parse_f32(value, 1.0, 60.0)?.round() as u32,
             "map" => self.keymap.add_map(value, kitty_mod)?,
             "clear_all_shortcuts" => {
                 if parse_bool(value)? {

@@ -25,6 +25,7 @@ use crate::config::load::{self, ConfigPaths, Loaded};
 use crate::config::model::{BUNDLED_FONT_FAMILY, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::config::watch::ConfigWatcher;
 use crate::shell::integration::{self, Integration};
+use crate::sidebar::thumbnail::Thumbnail;
 use crate::sidebar::{self, SidebarEntry};
 use crate::status::osc::ShellEvent;
 use crate::status::socket::{HookMessage, SocketServer};
@@ -132,6 +133,7 @@ fn log_shell_event(terminal: usize, event: &ShellEvent) {
 
 struct Entry {
     view: Entity<TerminalView>,
+    thumbnail: Entity<Thumbnail>,
     title: SharedString,
     /// `FENSTR_SESSION_ID` of its shell.
     session_id: String,
@@ -358,6 +360,18 @@ impl FenstrApp {
             entry
                 .view
                 .update(cx, |view, cx| view.apply_config(&self.config, cx));
+            let fps = self.config.thumbnail_fps;
+            entry.thumbnail.update(cx, |t, _| t.set_fps(fps));
+        }
+    }
+
+    /// Thumbnails only refresh while the sidebar shows them.
+    fn sync_thumbnails(&self, cx: &mut Context<Self>) {
+        let visible = self.terminals.sidebar_visible();
+        for entry in self.terminals.iter() {
+            entry
+                .thumbnail
+                .update(cx, |t, cx| t.set_visible(visible, cx));
         }
     }
 
@@ -485,9 +499,11 @@ impl FenstrApp {
         cx: &mut Context<Self>,
     ) -> Entry {
         let view = cx.new(|cx| TerminalView::new(session, config, cx));
+        let thumbnail = cx.new(|cx| Thumbnail::new(&view, config.thumbnail_fps, cx));
         let subscription = cx.subscribe_in(&view, window, Self::on_terminal_event);
         Entry {
             view,
+            thumbnail,
             title,
             session_id,
             status: Status::Idle,
@@ -646,6 +662,7 @@ impl FenstrApp {
         let index = self.terminals.active_index();
         self.apply_signal(index, Signal::Viewed, None, false, window, cx);
         self.sync_attention(cx);
+        self.sync_thumbnails(cx);
         cx.notify();
     }
 
@@ -725,6 +742,7 @@ impl Render for FenstrApp {
                 .enumerate()
                 .map(|(i, e)| SidebarEntry {
                     title: e.title.clone(),
+                    thumbnail: e.thumbnail.clone(),
                     active: i == active,
                     status: e.status,
                     color: self.status_color(e.status).map(|c| {

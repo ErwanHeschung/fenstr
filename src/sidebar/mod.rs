@@ -1,8 +1,10 @@
-//! Sidebar listing the terminals, with a status badge each. Shown with ≥ 2 terminals.
-//! Live thumbnails replace the plain entries in M7.
+//! Sidebar listing the terminals: a live thumbnail each, with its status badge. Shown
+//! with ≥ 2 terminals.
+
+pub mod thumbnail;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Hsla, Pixels, SharedString, div};
+use gpui::{AnyElement, Context, Entity, Hsla, Pixels, SharedString, div};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, IconName, Sizable};
@@ -10,9 +12,11 @@ use gpui_component::{ActiveTheme, IconName, Sizable};
 use crate::app::FenstrApp;
 use crate::config::model::BUNDLED_FONT_FAMILY;
 use crate::status::Status;
+use thumbnail::Thumbnail;
 
 pub struct SidebarEntry {
     pub title: SharedString,
+    pub thumbnail: Entity<Thumbnail>,
     pub active: bool,
     pub status: Status,
     /// Color of the status (badge, and border when it needs attention).
@@ -58,22 +62,11 @@ pub fn render(
             .then_some(entry.color)
             .flatten();
         let badge = entry.color.and_then(|c| badge(entry.status, c));
-        div()
-            .id(("terminal-entry", i))
+        let header = div()
             .flex()
             .items_center()
             .gap_2()
-            .pl_2()
-            .pr_1()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(attention.unwrap_or(gpui::transparent_black()))
-            .cursor_pointer()
-            .text_color(fg)
-            .when(entry.active, |d| d.bg(accent).text_color(accent_fg))
-            .hover(|s| s.bg(accent))
-            .on_click(cx.listener(move |this, _, window, cx| this.activate(i, window, cx)))
+            .pl_1()
             .child(
                 div()
                     .text_xs()
@@ -90,7 +83,6 @@ pub fn render(
                     .whitespace_nowrap()
                     .child(entry.title),
             )
-            .children(badge)
             .child(
                 Button::new(("close-terminal", i))
                     .icon(IconName::Close)
@@ -101,7 +93,40 @@ pub fn render(
                         cx.stop_propagation();
                         this.close_terminal(i, window, cx);
                     })),
-            )
+            );
+        let preview = div()
+            .relative()
+            .rounded_sm()
+            .overflow_hidden()
+            .child(entry.thumbnail)
+            .children(badge.map(|badge| {
+                div()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .flex()
+                    .items_center()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(bg.opacity(0.85))
+                    .child(badge)
+            }));
+        div()
+            .id(("terminal-entry", i))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(attention.unwrap_or(gpui::transparent_black()))
+            .cursor_pointer()
+            .text_color(fg)
+            .when(entry.active, |d| d.bg(accent).text_color(accent_fg))
+            .hover(|s| s.bg(accent))
+            .on_click(cx.listener(move |this, _, window, cx| this.activate(i, window, cx)))
+            .child(header)
+            .child(preview)
     });
 
     div()

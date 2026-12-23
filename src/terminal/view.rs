@@ -29,6 +29,8 @@ use crate::config::Config;
 use crate::config::model::{Border, CursorMotion, ImageLayout, Padding};
 use crate::status::osc::ShellEvent;
 
+pub mod miniature;
+
 /// Space between the terminal border and the window edges.
 const FRAME_GAP: f32 = 4.0;
 /// Smooth scroll: decay rate per second of the remaining offset.
@@ -61,7 +63,7 @@ pub enum TerminalViewEvent {
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct CellMetrics {
     width: Pixels,
     height: Pixels,
@@ -649,7 +651,7 @@ impl Render for TerminalView {
                     canvas(
                         |_, _, _| {},
                         move |bounds, (), window, _| {
-                            paint_image_layer(bounds, &image, layout, inner_radius, window);
+                            paint_image_layer(bounds, &image, layout, inner_radius, 1.0, window);
                         },
                     )
                     .size_full(),
@@ -782,13 +784,15 @@ fn paint_image_layer(
     image: &Arc<RenderImage>,
     layout: ImageLayout,
     radius: Pixels,
+    // Thumbnails draw the image as it would look on the full-size terminal, scaled down.
+    zoom: f32,
     window: &mut Window,
 ) {
     let scale = window.scale_factor();
     let device = image.size(0);
     let natural = size(
-        px(device.width.0 as f32 / scale),
-        px(device.height.0 as f32 / scale),
+        px(device.width.0 as f32 / scale * zoom),
+        px(device.height.0 as f32 / scale * zoom),
     );
     if natural.width <= px(0.0) || natural.height <= px(0.0) {
         return;

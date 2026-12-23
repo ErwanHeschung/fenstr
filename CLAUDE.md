@@ -79,7 +79,7 @@ src/
     session.rs         // TerminalSession: PTY + alacritty Term + metadata + status
     pty.rs             // spawn shell, reader/writer threads, resize
     view.rs            // full-size terminal rendering (grid -> GPUI elements)
-    thumbnail.rs       // scaled-down render of the same grid
+    view/miniature.rs  // the same rendering scaled down, for thumbnails
     cursor.rs          // cursor interpolation + trail
     glyphs.rs          // box-drawing / block / Powerline chars as vector shapes
   shell/
@@ -99,6 +99,7 @@ src/
     model.rs           // typed Config struct with defaults
   sidebar/
     mod.rs             // sidebar view, thumbnails list, + button
+    thumbnail.rs       // Thumbnail entity: throttled refresh + canvas paint
     badge.rs
 assets/
   fonts/               // bundled JetBrainsMono Nerd Font Mono (+ OFL.txt)
@@ -273,9 +274,12 @@ N lines arrive per frame (bulk output must stay fast).
   (avoids seams between prompt segments).
 
 ### Thumbnails
-Render the same `Term` grid at small scale (no per-glyph text shaping if too costly:
-colored cell blocks + coarse text is acceptable). Refresh ≤10 fps. Show last visible
-screen, not scrollback.
+The real rendering, scaled down: the live screen goes through the view's own shaping and
+paint code (text, styles, custom glyphs, cursor, background image + tint), with cell size,
+font size and image size multiplied by the fit scale. Keeps the terminal's aspect ratio.
+(A colored-blocks version was tried first and looked too cheap.) Refreshes when its terminal gets output, at
+most `thumbnail_fps` (default 10) times a second, and not at all while the sidebar is
+hidden. Always shows the live screen, even if that terminal's view is scrolled back.
 
 ---
 
