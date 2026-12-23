@@ -114,7 +114,10 @@ impl Pty {
 
         let mut cmd = CommandBuilder::new(&opts.command.program);
         cmd.args(&opts.command.args);
-        for key in STRIPPED_ENV {
+        for key in STRIPPED_ENV
+            .iter()
+            .chain(crate::gpu::hidden_from_children())
+        {
             cmd.env_remove(key);
         }
         for (key, _) in std::env::vars_os() {

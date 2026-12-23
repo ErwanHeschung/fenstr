@@ -74,6 +74,7 @@ close/minimize/maximize). Blurred background only works where the compositor sup
 ```
 src/
   main.rs              // app bootstrap, window, global keymap
+  gpu.rs               // keeps a sleeping secondary GPU asleep at startup
   chrome.rs            // window look: translucent surface, terminal card, theme for widgets
   app.rs               // AppState: Vec<TerminalSession>, active index, sidebar visibility
   terminal/
@@ -119,6 +120,23 @@ assets/
 - Coalesce renders: at most one repaint per frame per session; thumbnails can refresh at
   a lower rate (e.g. 10 fps) to save GPU.
 
+
+### Performance (measured; keep it that way)
+- **Idle costs nothing:** 0 frames and ~0% CPU with nothing changing. Never animate
+  continuously (a spinner redraws the whole window every frame: 13% CPU for as long as
+  a dev server runs). The visible terminal and each thumbnail are `cached` views:
+  a frame drawn for something else reuses their last paint.
+- **Startup:** GPUI enumerates every Vulkan device; on a laptop that wakes a suspended
+  discrete GPU (~1.5 s, 2 s → 0.24 s without it). `gpu.rs` sets
+  `VK_LOADER_DRIVERS_DISABLE` for sleeping, non-boot GPUs in Fenstr's own process only
+  (stripped from terminals; a value the user set is left alone).
+- **OSC scanner:** skips chunks without `ESC ]` (otherwise it costs 40% of alacritty's
+  parsing on escape-heavy output); a test checks every split of a stream gives the same
+  events.
+- Benchmarks (ignored tests): `PERF_FILE=big.txt cargo test --release perf_ -- --ignored
+  --nocapture` (parsing alone; PTY path). End to end: a script as `shell` in a scratch
+  config that times `cat` of big files, compared with kitty in the same session (battery
+  and heat change absolute numbers a lot).
 ---
 
 ## 4. Status model
@@ -156,7 +174,7 @@ code 0 follows the same rule as `Stop` (Done if not on screen, else Idle). `Erro
 the next command starts (OSC 133;C or `UserPromptSubmit`).
 
 "On screen" = the active terminal in a focused window. Badges show on the sidebar entry
-(spinner / bell / ✘ code / ✔). Awaiting/Error tint the entry's border (and the terminal's
+(dot / bell / exit code / check; no animated spinner, see Performance). Awaiting/Error tint the entry's border (and the terminal's
 own border when it is the visible one). When it happens off screen, a desktop notification
 is sent via `notify-send` (`notify_desktop`, default yes).
 

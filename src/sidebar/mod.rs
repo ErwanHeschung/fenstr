@@ -8,7 +8,6 @@ pub mod thumbnail;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, FontWeight, Hsla, Pixels, SharedString, div, px};
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::spinner::Spinner;
 use gpui_component::{Icon, Sizable};
 use gpui_kit_assets::IconName;
 
@@ -33,6 +32,8 @@ pub struct SidebarEntry {
 fn badge(status: Status, color: Hsla, chrome: &Chrome) -> Option<AnyElement> {
     let (icon, label): (Option<IconName>, SharedString) = match status {
         Status::Idle => return None,
+        // No spinner: an animation redraws the whole window every frame, for as long
+        // as the command runs (a dev server: hours).
         Status::Processing => (None, "Running".into()),
         Status::Awaiting => (Some(IconName::Bell), "Waiting".into()),
         Status::Error(code) => (Some(IconName::TriangleAlert), format!("Exit {code}").into()),
@@ -43,7 +44,11 @@ fn badge(status: Status, color: Hsla, chrome: &Chrome) -> Option<AnyElement> {
             .size(px(11.0))
             .text_color(color)
             .into_any_element(),
-        None => Spinner::new().color(color).xsmall().into_any_element(),
+        None => div()
+            .size(px(6.0))
+            .rounded_full()
+            .bg(color)
+            .into_any_element(),
     };
     Some(
         div()
@@ -96,7 +101,16 @@ pub fn render(
                     s.border_color(chrome.muted.opacity(0.45))
                 })
             })
-            .child(entry.thumbnail)
+            // Cached: redrawn only when this terminal changes, not on every frame
+            // another thumbnail asks for. Laid out from this style, not measured.
+            .child({
+                let aspect = entry.thumbnail.read(cx).aspect();
+                entry.thumbnail.cached(
+                    gpui::StyleRefinement::default()
+                        .w_full()
+                        .aspect_ratio(1.0 / aspect),
+                )
+            })
             .children(
                 badge.map(|badge| div().absolute().bottom(px(5.0)).right(px(5.0)).child(badge)),
             );

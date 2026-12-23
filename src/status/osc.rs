@@ -42,18 +42,72 @@ impl Perform for Sink {
     }
 }
 
+const ESC: u8 = 0x1b;
+const BEL: u8 = 0x07;
+const CAN: u8 = 0x18;
+const SUB: u8 = 0x1a;
+
+/// Finds the OSC sequences in PTY output. Only `ESC ]` starts one, so output without
+/// it (most of it) skips the parser: it costs 40% of alacritty's own parsing time on
+/// escape-heavy output otherwise. The parser restarts cleanly at any `ESC`, so the
+/// bytes it skips can't confuse it, as long as an OSC still open at the end of a
+/// chunk is followed into the next.
 #[derive(Default)]
 pub struct OscScanner {
     parser: Parser,
     sink: Sink,
+    /// The parser may be inside an OSC (or just saw `ESC`): feed the next chunk whole.
+    open: bool,
+    /// The previous chunk ended with an `ESC` the parser didn't get.
+    held_esc: bool,
 }
 
 impl OscScanner {
     /// Feeds PTY output; returns the events it completed (sequences may span calls).
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<ShellEvent> {
-        self.parser.advance(&mut self.sink, bytes);
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        // `open_before`: whether the OSC state carries into `bytes[start..]`.
+        let (start, open_before) = if self.open {
+            (Some(0), true)
+        } else if self.held_esc && bytes.first() == Some(&b']') {
+            self.parser.advance(&mut self.sink, &[ESC]);
+            (Some(0), true)
+        } else {
+            (bytes.windows(2).position(|w| w == [ESC, b']']), false)
+        };
+        let Some(start) = start else {
+            self.held_esc = bytes.last() == Some(&ESC);
+            return Vec::new();
+        };
+        let fed = &bytes[start..];
+        self.parser.advance(&mut self.sink, fed);
+        self.open = still_open(fed, open_before);
+        self.held_esc = false;
         std::mem::take(&mut self.sink.events)
     }
+}
+
+/// Whether an OSC may still be open after `fed` (or an `ESC` is pending at its end).
+/// Errs towards "open": that only costs feeding the next chunk too.
+fn still_open(fed: &[u8], open_before: bool) -> bool {
+    let mut open = open_before;
+    let mut i = 0;
+    while i < fed.len() {
+        match fed[i] {
+            ESC if i + 1 == fed.len() => return true,
+            ESC if fed[i + 1] == b']' => {
+                open = true;
+                i += 1;
+            }
+            // Ends the OSC (ST is ESC \; any other ESC aborts it), as do CAN and SUB.
+            ESC | BEL | CAN | SUB => open = false,
+            _ => {}
+        }
+        i += 1;
+    }
+    open
 }
 
 /// Parameters after the OSC number, joined back with `;` (vte splits on it, but URLs
@@ -265,6 +319,45 @@ mod tests {
             ]
         );
         assert!(scan(b"\x1b]6973;cmd=!!!\x07").is_empty());
+    }
+
+    /// A realistic stream: prompt marks, a CSI-colored line, an OSC aborted by CAN, ST
+    /// and BEL terminators, a lone ESC sequence, and UTF-8 text.
+    const STREAM: &[u8] = b"\x1b]133;A\x07\x1b[1;32m~/p\x1b[0m $ ls\r\n\
+        \x1b]133;C\x07\x1b]6973;cmd=bHM=\x07caf\xc3\xa9 \x1b[38;2;1;2;3mx\x1b[m\r\n\
+        \x1b]7;file://h/tmp\x1b\\\x1b]9;half\x18\x1b(B\x1b]133;D;1\x07\x1b]9;done\x07tail";
+
+    /// The fast path must find exactly what feeding everything finds, wherever reads
+    /// split the stream.
+    #[test]
+    fn skipping_never_changes_the_events() {
+        let mut reference = Parser::new();
+        let mut sink = Sink::default();
+        reference.advance(&mut sink, STREAM);
+        let expected = sink.events;
+        assert_eq!(expected.len(), 7, "{expected:?}");
+        for a in 0..=STREAM.len() {
+            for b in a..=STREAM.len() {
+                let mut scanner = OscScanner::default();
+                let mut events = scanner.advance(&STREAM[..a]);
+                events.extend(scanner.advance(&STREAM[a..b]));
+                events.extend(scanner.advance(&STREAM[b..]));
+                assert_eq!(events, expected, "split at {a} and {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_output_closes_nothing() {
+        let mut scanner = OscScanner::default();
+        assert!(scanner.advance(b"\x1b]133;A\x07").len() == 1);
+        assert!(!scanner.open);
+        assert!(
+            scanner
+                .advance(b"lots of text \x1b[31mred\x1b[m")
+                .is_empty()
+        );
+        assert!(!scanner.open && !scanner.held_esc);
     }
 
     #[test]

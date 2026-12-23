@@ -1,6 +1,7 @@
 mod app;
 mod chrome;
 mod config;
+mod gpu;
 mod persist;
 mod shell;
 mod sidebar;
@@ -185,6 +186,7 @@ fn start_hook_socket() -> Option<app::HookSocket> {
 }
 
 fn run_app() {
+    gpu::keep_sleeping_gpus_asleep();
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
         .run(|cx: &mut App| {

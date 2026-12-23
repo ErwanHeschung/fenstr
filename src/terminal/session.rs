@@ -624,6 +624,93 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// Benchmark: throughput of the parsing alone (no PTY, no rendering), and the cost
+    /// of one screen snapshot.
+    /// `PERF_FILE=big.txt cargo test --release perf_parse -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn perf_parse() {
+        let path = std::env::var("PERF_FILE").expect("PERF_FILE");
+        let data = std::fs::read(path).unwrap();
+        let (tx, _rx) = async_channel::unbounded();
+        let size = GridSize {
+            cols: 110,
+            rows: 32,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        let proxy = EventProxy {
+            tx,
+            writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            palette: Arc::new(RwLock::new(Palette::default())),
+            size: Arc::new(Mutex::new(size)),
+        };
+        let mut term = Term::new(term_config(10_000, CursorShape::Block), &size, proxy);
+        let mut parser: Processor = Processor::new();
+        let t = Instant::now();
+        for chunk in data.chunks(64 * 1024) {
+            parser.advance(&mut term, chunk);
+        }
+        let parse = t.elapsed();
+        let mut osc = OscScanner::default();
+        let t = Instant::now();
+        for chunk in data.chunks(64 * 1024) {
+            std::hint::black_box(osc.advance(chunk));
+        }
+        let scan = t.elapsed();
+        let palette = Palette::default();
+        let t = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(GridSnapshot::from_term(&term, &palette, 0, true));
+        }
+        let snap = t.elapsed() / 100;
+        let mb = data.len() as f64 / 1e6;
+        eprintln!(
+            "{mb:.0} MB: alacritty {parse:.2?} ({:.0} MB/s), osc scan {scan:.2?}, snapshot {snap:.2?}",
+            mb / parse.as_secs_f64()
+        );
+    }
+
+    /// Benchmark: the PTY path without rendering, `cat` through a real session until it
+    /// exits, the view's work replaced by a snapshot per wakeup.
+    /// `PERF_FILE=big.txt cargo test --release perf_pty -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn perf_pty() {
+        let path = std::env::var("PERF_FILE").expect("PERF_FILE");
+        let session = TerminalSession::spawn(SessionOptions {
+            command: ShellCommand {
+                program: "/bin/cat".into(),
+                args: vec![path],
+            },
+            cwd: None,
+            env: Vec::new(),
+            size: GridSize {
+                cols: 95,
+                rows: 30,
+                cell_width: 9,
+                cell_height: 18,
+            },
+            scrollback_lines: 10_000,
+            cursor_shape: CursorShape::Block,
+            palette: Palette::default(),
+        })
+        .unwrap();
+        let events = session.events();
+        let t = Instant::now();
+        while let Ok(e) = events.recv_blocking() {
+            match e {
+                SessionEvent::Wakeup => {
+                    session.clear_dirty();
+                    std::hint::black_box(session.snapshot(true));
+                }
+                SessionEvent::Exited => break,
+                _ => {}
+            }
+        }
+        eprintln!("cat through the PTY: {:.2?}", t.elapsed());
+    }
+
     fn spawn_sh(script: &str) -> TerminalSession {
         let session = TerminalSession::spawn(SessionOptions {
             command: ShellCommand {

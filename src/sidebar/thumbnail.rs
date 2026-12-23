@@ -97,17 +97,23 @@ impl Thumbnail {
     }
 }
 
-impl Render for Thumbnail {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let aspect = self
-            .miniature
+impl Thumbnail {
+    /// Height / width, kept within bounds so a very tall or wide terminal still
+    /// gives a usable preview.
+    pub fn aspect(&self) -> f32 {
+        self.miniature
             .as_ref()
             .map(Miniature::aspect)
             .filter(|a| *a > 0.0)
-            .map_or(DEFAULT_ASPECT, |a| a.clamp(MIN_ASPECT, MAX_ASPECT));
+            .map_or(DEFAULT_ASPECT, |a| a.clamp(MIN_ASPECT, MAX_ASPECT))
+    }
+}
+
+impl Render for Thumbnail {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .w_full()
-            .aspect_ratio(1.0 / aspect)
+            .aspect_ratio(1.0 / self.aspect())
             .overflow_hidden()
             .children(self.miniature.clone().map(Miniature::render))
     }

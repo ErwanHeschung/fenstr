@@ -970,7 +970,13 @@ impl Render for FenstrApp {
                     .px(gutter)
                     .pb(gutter)
                     .children(sidebar)
-                    .child(div().flex_1().min_w_0().h_full().children(active_view)),
+                    // Cached: a frame drawn for something else (a thumbnail, the title
+                    // bar) reuses the terminal's last paint instead of re-shaping it.
+                    // It still redraws when notified (output, cursor, attention) and on
+                    // focus or size changes (those refresh the whole window).
+                    .child(div().flex_1().min_w_0().h_full().children(
+                        active_view.map(|v| v.cached(gpui::StyleRefinement::default().size_full())),
+                    )),
             )
     }
 }
