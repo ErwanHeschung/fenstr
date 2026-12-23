@@ -15,7 +15,7 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb};
 
-use super::pty::{Pty, PtyError, PtyOptions, ShellCommand, SpawnedPty};
+use super::pty::{ProcessInfo, Pty, PtyError, PtyOptions, ShellCommand, SpawnedPty};
 use crate::config::theme::{Palette, dim};
 use crate::status::osc::{OscScanner, ShellEvent};
 
@@ -243,6 +243,10 @@ impl TerminalSession {
         self.term.lock().resize(size);
         self.pty
             .resize(size.cols, size.rows, size.cell_width, size.cell_height);
+    }
+
+    pub fn process_info(&self) -> ProcessInfo {
+        self.pty.process_info()
     }
 
     pub fn mode(&self) -> TermMode {
@@ -645,6 +649,50 @@ mod tests {
     }
 
     /// Waits for the shell to exit, failing after a timeout.
+    #[test]
+    fn process_info_sees_the_running_command() {
+        // An interactive bash gives `sleep` its own process group, which becomes the
+        // terminal's foreground one. (`; true` keeps bash from exec'ing sleep.)
+        let session = TerminalSession::spawn(SessionOptions {
+            command: ShellCommand {
+                program: "/bin/bash".into(),
+                args: [
+                    "--norc",
+                    "--noprofile",
+                    "-i",
+                    "-c",
+                    "cd /tmp; sleep 5; true",
+                ]
+                .map(String::from)
+                .to_vec(),
+            },
+            cwd: None,
+            env: Vec::new(),
+            size: GridSize {
+                cols: 40,
+                rows: 5,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            scrollback_lines: 100,
+            cursor_shape: CursorShape::Block,
+            palette: Palette::default(),
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let info = loop {
+            let info = session.process_info();
+            // Right after the fork, the new group's leader is still a copy of bash.
+            let started = info.foreground.as_ref().is_some_and(|a| a[0] == "sleep");
+            if started || Instant::now() > deadline {
+                break info;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(info.foreground, Some(vec!["sleep".into(), "5".into()]));
+        assert_eq!(info.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+    }
+
     fn wait_exit(session: &TerminalSession) {
         let events = session.events();
         let deadline = Instant::now() + Duration::from_secs(5);

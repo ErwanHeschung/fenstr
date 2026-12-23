@@ -69,6 +69,27 @@ pub struct Pty {
     master: Box<dyn MasterPty + Send>,
     /// Always `Some` until dropped.
     child: Option<Box<dyn Child + Send + Sync>>,
+    shell_pid: Option<u32>,
+}
+
+/// What runs in a terminal, read from `/proc`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// The shell's working directory.
+    pub cwd: Option<PathBuf>,
+    /// Arguments of the foreground process, when it isn't the shell itself (a command
+    /// is running).
+    pub foreground: Option<Vec<String>>,
+}
+
+fn proc_cmdline(pid: i32) -> Option<Vec<String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = raw
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    (!args.is_empty()).then_some(args)
 }
 
 /// Result of [`Pty::spawn`]: the PTY plus its I/O ends.
@@ -120,6 +141,7 @@ impl Pty {
             program: opts.command.program.clone(),
             reason: format!("{e:#}"),
         })?;
+        let shell_pid = child.process_id();
         // The child holds its own handle to the slave; ours must go so that reads on the
         // master return EOF/EIO once the child exits.
         drop(pair.slave);
@@ -137,10 +159,26 @@ impl Pty {
             pty: Self {
                 master: pair.master,
                 child: Some(child),
+                shell_pid,
             },
             reader,
             writer,
         })
+    }
+
+    /// "Is a command running?" is "is the terminal's foreground process group another one
+    /// than the shell's?", so shell builtins (`cd`) never count.
+    pub fn process_info(&self) -> ProcessInfo {
+        let Some(shell) = self.shell_pid.and_then(|p| i32::try_from(p).ok()) else {
+            return ProcessInfo::default();
+        };
+        let cwd = std::fs::read_link(format!("/proc/{shell}/cwd")).ok();
+        let foreground = self
+            .master
+            .process_group_leader()
+            .filter(|&leader| leader > 0 && leader != shell)
+            .and_then(proc_cmdline);
+        ProcessInfo { cwd, foreground }
     }
 
     pub fn resize(&self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {

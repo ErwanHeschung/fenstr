@@ -346,24 +346,32 @@ impl Cell {
         }
     }
 
-    /// Nerd Font Powerline separators U+E0B0–U+E0BF.
+    /// Nerd Font Powerline separators U+E0B0–U+E0BF. A solid separator's straight side
+    /// goes `o` into the next cell: that cell has the separator's color as background,
+    /// and two anti-aliased edges meeting mid-pixel would leave a darker seam.
     fn powerline(&self, cp: u32) -> Vec<Shape> {
         let (w, h, t) = (self.w, self.h, self.t);
         let mid = h / 2.0;
+        let o = (w * 0.15).min(1.0);
         let poly = |pts: &[(f32, f32)]| vec![Shape::Polygon(pts.to_vec())];
+        let cap = |cx: f32, dir: f32| {
+            let mut pts = half_ellipse(cx, mid, w, mid, dir, None);
+            pts.extend([(cx - dir * o, h), (cx - dir * o, 0.0)]);
+            vec![Shape::Polygon(pts)]
+        };
         match cp {
-            0xE0B0 => poly(&[(0.0, 0.0), (w, mid), (0.0, h)]),
-            0xE0B2 => poly(&[(w, 0.0), (0.0, mid), (w, h)]),
+            0xE0B0 => poly(&[(-o, 0.0), (0.0, 0.0), (w, mid), (0.0, h), (-o, h)]),
+            0xE0B2 => poly(&[(w + o, 0.0), (w, 0.0), (0.0, mid), (w, h), (w + o, h)]),
             0xE0B1 => vec![line(0.0, 0.0, w, mid, t), line(w, mid, 0.0, h, t)],
             0xE0B3 => vec![line(w, 0.0, 0.0, mid, t), line(0.0, mid, w, h, t)],
-            0xE0B4 => poly(&half_ellipse(0.0, mid, w, mid, 1.0, None)),
+            0xE0B4 => cap(0.0, 1.0),
             0xE0B5 => poly(&half_ellipse(0.0, mid, w, mid, 1.0, Some(t))),
-            0xE0B6 => poly(&half_ellipse(w, mid, w, mid, -1.0, None)),
+            0xE0B6 => cap(w, -1.0),
             0xE0B7 => poly(&half_ellipse(w, mid, w, mid, -1.0, Some(t))),
-            0xE0B8 => poly(&[(0.0, 0.0), (w, h), (0.0, h)]),
-            0xE0BA => poly(&[(w, 0.0), (w, h), (0.0, h)]),
-            0xE0BC => poly(&[(0.0, 0.0), (w, 0.0), (0.0, h)]),
-            0xE0BE => poly(&[(0.0, 0.0), (w, 0.0), (w, h)]),
+            0xE0B8 => poly(&[(-o, 0.0), (0.0, 0.0), (w, h), (-o, h)]),
+            0xE0BA => poly(&[(w, 0.0), (w + o, 0.0), (w + o, h), (0.0, h)]),
+            0xE0BC => poly(&[(-o, 0.0), (w, 0.0), (0.0, h), (-o, h)]),
+            0xE0BE => poly(&[(0.0, 0.0), (w + o, 0.0), (w + o, h), (w, h)]),
             0xE0B9 | 0xE0BF => vec![line(0.0, 0.0, w, h, t)],
             _ => vec![line(0.0, h, w, 0.0, t)], // E0BB, E0BD
         }
@@ -480,7 +488,21 @@ mod tests {
     #[test]
     fn powerline_triangle_fills_the_cell_height() {
         let s = shapes('\u{E0B0}', 8.0, 16.0, 1.0).unwrap();
-        assert_eq!(bounds(&s), (0.0, 0.0, 8.0, 16.0));
+        // The flat side reaches 1px into the previous cell (no seam), the tip ends at
+        // the cell's edge.
+        assert_eq!(bounds(&s), (-1.0, 0.0, 8.0, 16.0));
+    }
+
+    #[test]
+    fn round_caps_overlap_their_pill() {
+        // Right cap: flat side on the left, into the pill's last cell.
+        let right = bounds(&shapes('\u{E0B4}', 8.0, 16.0, 1.0).unwrap());
+        assert_eq!((right.0, right.1, right.3), (-1.0, 0.0, 16.0));
+        assert!((right.2 - 8.0).abs() < 1e-4);
+        // Left cap: flat side on the right.
+        let left = bounds(&shapes('\u{E0B6}', 8.0, 16.0, 1.0).unwrap());
+        assert_eq!(left.2, 9.0);
+        assert!(left.0.abs() < 1e-4);
     }
 
     #[test]

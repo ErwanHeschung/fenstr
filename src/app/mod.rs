@@ -2,9 +2,13 @@
 
 mod background;
 mod notify;
+mod persist;
+mod settings;
+pub mod shutdown;
 mod state;
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,12 +22,14 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::notification::Notification;
 use gpui_component::{IconName, Sizable, TitleBar, WindowExt};
 
+use crate::chrome::{self, Chrome};
 use crate::config::Config;
 use crate::config::keymap::{Action, Mods};
 use crate::config::kitty_conf::Warning;
 use crate::config::load::{self, ConfigPaths, Loaded};
 use crate::config::model::{BUNDLED_FONT_FAMILY, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::config::watch::ConfigWatcher;
+use crate::persist::snapshot::{SavedSession, SessionSnapshot};
 use crate::shell::integration::{self, Integration};
 use crate::sidebar::thumbnail::Thumbnail;
 use crate::sidebar::{self, SidebarEntry};
@@ -54,16 +60,26 @@ pub struct HookSocket {
 }
 
 /// Starts a shell with the configured options. Its real size is set on first paint.
+/// `cwd` and `extra_env` come from a restored session.
 pub fn spawn_session(
     config: &Config,
     integration: Option<&Integration>,
     session_id: &str,
     socket: Option<&Path>,
+    cwd: Option<PathBuf>,
+    extra_env: &BTreeMap<String, String>,
 ) -> Result<TerminalSession, SessionError> {
     let shell = ShellCommand::user_shell(config.shell.as_deref());
     let (command, mut env) = integration::prepare(integration, shell, &config.prompt, |k| {
         std::env::var(k).ok()
     });
+    // Fenstr's own variables can't be overridden: they identify the terminal.
+    env.extend(
+        extra_env
+            .iter()
+            .filter(|(k, _)| !k.starts_with("FENSTR_"))
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
     env.push(("FENSTR_SESSION_ID".to_owned(), session_id.to_owned()));
     if let Some(socket) = socket {
         env.push((
@@ -78,7 +94,7 @@ pub fn spawn_session(
     tracing::debug!(program = %command.program, args = ?command.args, "starting shell");
     TerminalSession::spawn(SessionOptions {
         command,
-        cwd: None,
+        cwd,
         env,
         size: GridSize {
             cols: 80,
@@ -139,8 +155,16 @@ struct Entry {
     session_id: String,
     status: Status,
     /// Claude Code session running in it, from `SessionStart` until `SessionEnd`.
-    #[allow(dead_code)] // read by session restore (M8)
     claude_session_id: Option<String>,
+    /// Last directory reported by the shell (OSC 7), when `/proc` can't tell.
+    cwd: Option<PathBuf>,
+    /// Command line typed for the running command (shell integration).
+    command: Option<String>,
+    /// The running command was typed with a leading space: not saved.
+    hidden_command: bool,
+    /// Carried over from the session file (see [`SessionSnapshot`]).
+    pinned_restart: bool,
+    env_overrides: BTreeMap<String, String>,
     _subscription: Subscription,
 }
 
@@ -197,25 +221,48 @@ pub struct FenstrApp {
     _hook_task: Option<Task<()>>,
     _activation: Subscription,
     _reload_task: Task<()>,
+    /// Colors and font of the window around the terminals.
+    chrome: Rc<Chrome>,
+    /// Session saving (see `persist.rs`).
+    saver: persist::Saver,
+    _persist_task: Task<()>,
+    /// Closing was confirmed (or needs no confirmation): don't ask again.
+    closing: bool,
+}
+
+/// Everything prepared before the window opens.
+pub struct Startup {
+    /// Must already have gone through [`check_font`].
+    pub loaded: Loaded,
+    pub paths: Option<ConfigPaths>,
+    pub integration: Option<Integration>,
+    pub socket: Option<HookSocket>,
+    /// The first terminal and its `FENSTR_SESSION_ID`.
+    pub first: (TerminalSession, String),
+    /// Session saved last time, if restoring is on.
+    pub saved: Option<SavedSession>,
+    /// kitty settings to offer importing (first start only).
+    pub kitty_import: Option<crate::config::kitty_import::KittyImport>,
 }
 
 impl FenstrApp {
-    /// `loaded` must already have gone through [`check_font`].
-    pub fn new(
-        loaded: Loaded,
-        paths: Option<ConfigPaths>,
-        integration: Option<Integration>,
-        socket: Option<HookSocket>,
-        first: (TerminalSession, String),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let Startup {
+            loaded,
+            paths,
+            integration,
+            socket,
+            first,
+            saved,
+            kitty_import,
+        } = startup;
         let Loaded {
             config,
             warnings,
             files,
         } = loaded;
         let config = Rc::new(config);
+        let chrome = Rc::new(Chrome::new(&config, cx));
         let shell = ShellCommand::user_shell(config.shell.as_deref()).program;
         let default_title: SharedString = shell
             .rsplit('/')
@@ -279,8 +326,14 @@ impl FenstrApp {
             _hook_task: hook_task,
             _activation: activation,
             _reload_task: reload_task,
+            chrome,
+            saver: persist::Saver::new(),
+            _persist_task: persist::spawn_loop(cx),
+            closing: false,
         };
+        chrome::apply_theme(&this.config, &this.chrome, cx);
         this.watch(&files);
+        this.install_close_guard(window, cx);
         this.apply_window_look(window, cx);
         // Notifications live in gpui-component's Root, which wraps this view and only
         // exists once the window is built: report startup problems after the first frame.
@@ -289,6 +342,7 @@ impl FenstrApp {
         });
         this.focus_active(window, cx);
         this.sync_window_title(window);
+        this.startup_questions(kitty_import, saved, window, cx);
         this
     }
 
@@ -348,6 +402,8 @@ impl FenstrApp {
             (loaded.config.font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
 
         self.config = Rc::new(loaded.config);
+        self.chrome = Rc::new(Chrome::new(&self.config, cx));
+        chrome::apply_theme(&self.config, &self.chrome, cx);
         self.apply_config_to_terminals(cx);
         self.apply_window_look(window, cx);
         self.watch(&loaded.files);
@@ -508,6 +564,11 @@ impl FenstrApp {
             session_id,
             status: Status::Idle,
             claude_session_id: None,
+            cwd: None,
+            command: None,
+            hidden_command: false,
+            pinned_restart: false,
+            env_overrides: BTreeMap::new(),
             _subscription: subscription,
         }
     }
@@ -609,24 +670,48 @@ impl FenstrApp {
     }
 
     fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_terminal(None, window, cx) {
+            self.after_switch(window, cx);
+        }
+    }
+
+    /// Adds a terminal (fresh, or from a saved snapshot) and makes it active. Reports
+    /// failures itself.
+    fn open_terminal(
+        &mut self,
+        restored: Option<&SessionSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let session_id = new_session_id();
         let socket = self.socket.as_ref().map(SocketServer::path);
-        match spawn_session(&self.config, self.integration.as_ref(), &session_id, socket) {
+        let no_env = BTreeMap::new();
+        let spawned = spawn_session(
+            &self.config,
+            self.integration.as_ref(),
+            &session_id,
+            socket,
+            restored.and_then(|s| s.cwd.clone()),
+            restored.map_or(&no_env, |s| &s.env_overrides),
+        );
+        match spawned {
             Ok(session) => {
-                let entry = Self::make_entry(
-                    &self.config,
-                    session,
-                    session_id,
-                    self.default_title.clone(),
-                    window,
-                    cx,
-                );
+                let title = restored
+                    .map(|s| s.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .map_or_else(|| self.default_title.clone(), SharedString::from);
+                let mut entry =
+                    Self::make_entry(&self.config, session, session_id, title, window, cx);
+                if let Some(s) = restored {
+                    entry.pinned_restart = s.pinned_restart;
+                    entry.env_overrides = s.env_overrides.clone();
+                }
                 let image = self.image.clone();
                 entry
                     .view
                     .update(cx, |view, cx| view.set_background_image(image, cx));
                 self.terminals.push(entry);
-                self.after_switch(window, cx);
+                true
             }
             Err(e) => {
                 tracing::error!("could not open a new terminal: {e}");
@@ -634,6 +719,7 @@ impl FenstrApp {
                     Notification::error(e.to_string()).title("Could not open a new terminal"),
                     cx,
                 );
+                false
             }
         }
     }
@@ -644,6 +730,9 @@ impl FenstrApp {
             return;
         }
         if self.terminals.is_empty() {
+            // Every terminal was closed on purpose: nothing to restore next time.
+            self.persist(true, cx);
+            self.closing = true;
             window.remove_window();
             return;
         }
@@ -707,6 +796,13 @@ impl FenstrApp {
             }
             TerminalViewEvent::Shell(event) => {
                 log_shell_event(index, event);
+                if let Some(entry) = self.terminals.get_mut(index) {
+                    let before = entry.command.clone();
+                    persist::track(entry, event);
+                    if entry.command != before && self.terminals.sidebar_visible() {
+                        cx.notify(); // the sidebar shows it
+                    }
+                }
                 if let Some(signal) = status::shell_signal(event) {
                     let (detail, explicit) = match event {
                         ShellEvent::Notification { title, body } => {
@@ -727,8 +823,44 @@ impl FenstrApp {
     }
 }
 
+/// Title of a sidebar entry: a path title is shortened to `~/…`, keeping its end (the
+/// part that tells terminals apart).
+fn entry_title(entry: &Entry) -> SharedString {
+    let title = entry.title.trim();
+    let (path, rest) = title.split_once("  ").unwrap_or((title, ""));
+    if !path.starts_with('/') {
+        return entry.title.clone();
+    }
+    let short = persist::display_dir(std::path::Path::new(path));
+    let parts: Vec<&str> = short.split('/').collect();
+    let short = if parts.len() > 3 {
+        format!("…/{}", parts[parts.len() - 2..].join("/"))
+    } else {
+        short
+    };
+    if rest.is_empty() {
+        short.into()
+    } else {
+        format!("{short}  {}", rest.trim()).into()
+    }
+}
+
+/// Second line of a sidebar entry: the running command, else the directory when the
+/// title isn't already a path.
+fn subtitle(entry: &Entry) -> Option<SharedString> {
+    if let Some(command) = &entry.command {
+        return Some(command.clone().into());
+    }
+    let title = entry.title.trim();
+    if title.starts_with('/') || title.starts_with('~') {
+        return None;
+    }
+    Some(persist::display_dir(entry.cwd.as_deref()?).into())
+}
+
 impl Render for FenstrApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let chrome = self.chrome.clone();
         let title = self
             .terminals
             .active()
@@ -741,65 +873,102 @@ impl Render for FenstrApp {
                 .iter()
                 .enumerate()
                 .map(|(i, e)| SidebarEntry {
-                    title: e.title.clone(),
+                    title: entry_title(e),
+                    subtitle: subtitle(e),
                     thumbnail: e.thumbnail.clone(),
                     active: i == active,
                     status: e.status,
-                    color: self.status_color(e.status).map(|c| {
-                        gpui::Rgba {
-                            r: f32::from(c.r) / 255.0,
-                            g: f32::from(c.g) / 255.0,
-                            b: f32::from(c.b) / 255.0,
-                            a: 1.0,
-                        }
-                        .into()
-                    }),
+                    color: self.status_color(e.status).map(|c| chrome::hsla(c, 1.0)),
                 })
                 .collect();
-            sidebar::render(entries, px(self.config.sidebar_width), cx)
+            sidebar::render(entries, &chrome, px(self.config.sidebar_width), cx)
+        });
+        let radii = gpui_component::window_corner_radii(window, cx);
+        let gutter = px(chrome::GUTTER);
+        let sidebar_space = if sidebar.is_some() {
+            px(self.config.sidebar_width) + gutter
+        } else {
+            px(0.0)
+        };
+        let hole = active_view.is_some().then(|| {
+            let inset = gpui::Edges {
+                top: gpui_component::TITLE_BAR_HEIGHT,
+                right: gutter,
+                bottom: gutter,
+                left: gutter + sidebar_space,
+            };
+            (inset, px(self.config.border.radius))
         });
 
         div()
             .key_context(CONTEXT)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
+            .child(chrome::surface(chrome.surface, radii, hole))
+            .font_family(chrome.font.clone())
+            .text_color(chrome.text)
             .capture_key_down(cx.listener(Self::on_key_capture))
             .child(
-                TitleBar::new().child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .items_center()
-                        .gap_2()
-                        .pr_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(title),
-                        )
-                        .child(
-                            Button::new("new-terminal")
-                                .icon(IconName::Plus)
-                                .ghost()
-                                .small()
-                                .tooltip("New terminal (Ctrl+Shift+T)")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.new_terminal(window, cx);
-                                })),
-                        ),
-                ),
+                TitleBar::new()
+                    .bg(gpui::transparent_black())
+                    .border_b_0()
+                    .text_color(chrome.muted)
+                    .on_close_window({
+                        let this = cx.entity().downgrade();
+                        move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| this.request_close(window, cx));
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .pr_1()
+                            // Balances the buttons on the right so the title is centered.
+                            .child(div().w(px(60.0)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(chrome.muted)
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(title),
+                                    ),
+                            )
+                            .child(self.settings_button(cx))
+                            .child(
+                                Button::new("new-terminal")
+                                    .icon(IconName::Plus)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("New terminal (Ctrl+Shift+T)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_terminal(window, cx);
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    .gap(gutter)
+                    .px(gutter)
+                    .pb(gutter)
                     .children(sidebar)
                     .child(div().flex_1().min_w_0().h_full().children(active_view)),
             )

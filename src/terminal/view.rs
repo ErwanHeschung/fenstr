@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::Rgb;
@@ -25,14 +25,15 @@ use super::session::{
     CellStyle, CursorKind, GridSize, GridSnapshot, SelectionKind, SessionEvent, SnapCell,
     TerminalSession, ViewportPoint,
 };
+use crate::chrome;
 use crate::config::Config;
-use crate::config::model::{Border, CursorMotion, ImageLayout, Padding};
+use crate::config::model::{Border, CursorMotion, ImageLayout, PX_PER_POINT, Padding};
+use crate::persist::restore::{self, Action};
 use crate::status::osc::ShellEvent;
+use crate::terminal::pty::ProcessInfo;
 
 pub mod miniature;
 
-/// Space between the terminal border and the window edges.
-const FRAME_GAP: f32 = 4.0;
 /// Smooth scroll: decay rate per second of the remaining offset.
 const SCROLL_SPEED: f32 = 18.0;
 /// Wheel jumps larger than this (in lines) are not animated.
@@ -41,6 +42,12 @@ const MAX_SMOOTH_LINES: f32 = 24.0;
 const TRAIL_ALPHA: f32 = 0.45;
 
 const CONTEXT: &str = "Terminal";
+/// Restored input waits for the shell's line editor (it turns bracketed paste on). If
+/// that never shows: this long after the first prompt, or after start when no prompt
+/// comes (a shell with Fenstr's integration always reports one, but rc files can be slow).
+const READY_AFTER_PROMPT: Duration = Duration::from_millis(1500);
+const READY_WITHOUT_PROMPT: Duration = Duration::from_secs(5);
+const READY_WITHOUT_PROMPT_INTEGRATED: Duration = Duration::from_secs(30);
 
 /// Keys that gpui-component binds in the enclosing `Root` context (focus cycling, copy,
 /// context menu) but that must reach the shell while a terminal is focused. A `NoAction`
@@ -128,7 +135,8 @@ impl Look {
     fn from_config(config: &Config) -> Self {
         Self {
             font: font(config.font_family.clone()),
-            font_size: px(config.font_size),
+            // In points, like kitty: 12pt is 16px.
+            font_size: px(config.font_size * PX_PER_POINT),
             padding: config.window_padding,
             background: config.palette.background,
             background_opacity: config.background.opacity,
@@ -163,6 +171,10 @@ pub struct TerminalView {
     last_mouse_cell: Option<(usize, usize)>,
     /// Fractional wheel lines not yet applied.
     scroll_remainder: f32,
+    /// What to type once the shell is ready (restored session).
+    pending: Option<Action>,
+    prompt_seen: bool,
+    _pending_timer: Option<Task<()>>,
     _events: Task<()>,
 }
 
@@ -174,6 +186,24 @@ fn hsla(c: Rgb) -> Hsla {
         a: 1.0,
     }
     .into()
+}
+
+/// Cell size for the look's font. Needs no window, so a terminal that was never shown
+/// (restored in the background) can still be drawn as a thumbnail.
+fn cell_metrics(look: &Look, cx: &App) -> CellMetrics {
+    let text_system = cx.text_system();
+    let (font, font_size) = (&look.font, look.font_size);
+    let font_id = text_system.resolve_font(font);
+    let width = text_system
+        .advance(font_id, font_size, 'm')
+        .map(|s| s.width)
+        .unwrap_or(font_size * 0.6);
+    let ascent = text_system.ascent(font_id, font_size);
+    let descent = text_system.descent(font_id, font_size);
+    CellMetrics {
+        width,
+        height: (ascent + descent.abs()).ceil(),
+    }
 }
 
 impl TerminalView {
@@ -207,6 +237,9 @@ impl TerminalView {
             mouse_held: None,
             last_mouse_cell: None,
             scroll_remainder: 0.0,
+            pending: None,
+            prompt_seen: false,
+            _pending_timer: None,
             _events: task,
         }
     }
@@ -230,6 +263,48 @@ impl TerminalView {
         cx.notify();
     }
 
+    pub fn process_info(&self) -> ProcessInfo {
+        self.session.process_info()
+    }
+
+    /// Types `action`'s input into the shell once its line editor is ready.
+    /// `integrated`: the shell reports its prompts (Fenstr's shell integration).
+    pub fn type_when_ready(&mut self, action: Action, integrated: bool, cx: &mut Context<Self>) {
+        if action == Action::None {
+            return;
+        }
+        self.pending = Some(action);
+        let timeout = if integrated {
+            READY_WITHOUT_PROMPT_INTEGRATED
+        } else {
+            READY_WITHOUT_PROMPT
+        };
+        self.pending_timeout(timeout, cx);
+    }
+
+    fn pending_timeout(&mut self, after: Duration, cx: &mut Context<Self>) {
+        self._pending_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |view, _| view.send_pending(true));
+        }));
+    }
+
+    fn send_pending(&mut self, timed_out: bool) {
+        if self.pending.is_none() {
+            return;
+        }
+        let bracketed = self.session.mode().contains(TermMode::BRACKETED_PASTE);
+        if !bracketed && !timed_out {
+            return;
+        }
+        if let Some(action) = self.pending.take() {
+            if let Some(bytes) = restore::input(&action, bracketed) {
+                self.session.write(&bytes);
+            }
+            self._pending_timer = None;
+        }
+    }
+
     pub fn set_attention(&mut self, color: Option<Rgb>, cx: &mut Context<Self>) {
         if self.attention != color {
             self.attention = color;
@@ -247,6 +322,7 @@ impl TerminalView {
                 // Output arriving: animating would only slow bulk output down.
                 self.stop_scroll_animation();
                 self.session.clear_dirty();
+                self.send_pending(false);
                 cx.notify();
             }
             SessionEvent::Title(title) => cx.emit(TerminalViewEvent::TitleChanged(title)),
@@ -255,31 +331,21 @@ impl TerminalView {
             }
             // Visual/desktop bell comes with the status work (M6).
             SessionEvent::Bell => {}
-            SessionEvent::Shell(e) => cx.emit(TerminalViewEvent::Shell(e)),
+            SessionEvent::Shell(e) => {
+                if e == ShellEvent::PromptStart && self.pending.is_some() && !self.prompt_seen {
+                    self.prompt_seen = true;
+                    self.pending_timeout(READY_AFTER_PROMPT, cx);
+                }
+                cx.emit(TerminalViewEvent::Shell(e));
+            }
             SessionEvent::Exited => cx.emit(TerminalViewEvent::Exited),
         }
     }
 
-    fn metrics(&mut self, window: &Window, cx: &App) -> CellMetrics {
-        if let Some(m) = self.metrics {
-            return m;
-        }
-        let text_system = window.text_system();
-        let (font, font_size) = (&self.look.font, self.look.font_size);
-        let font_id = text_system.resolve_font(font);
-        let width = cx
-            .text_system()
-            .advance(font_id, font_size, 'm')
-            .map(|s| s.width)
-            .unwrap_or(font_size * 0.6);
-        let ascent = text_system.ascent(font_id, font_size);
-        let descent = text_system.descent(font_id, font_size);
-        let m = CellMetrics {
-            width,
-            height: (ascent + descent.abs()).ceil(),
-        };
-        self.metrics = Some(m);
-        m
+    fn metrics(&mut self, cx: &App) -> CellMetrics {
+        *self
+            .metrics
+            .get_or_insert_with(|| cell_metrics(&self.look, cx))
     }
 
     /// Copies the selection to the clipboard. Returns whether there was one.
@@ -609,7 +675,7 @@ impl Render for TerminalView {
             // The border color and the cursor style follow window focus.
             self._activation = Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
         }
-        let metrics = self.metrics(window, cx);
+        let metrics = self.metrics(cx);
         let session = self.session.clone();
         let geometry = self.geometry.clone();
         let cursor = self.cursor.clone();
@@ -630,16 +696,14 @@ impl Render for TerminalView {
         };
         let radius = px(look.border.radius);
         let inner_radius = (radius - border_width).max(px(0.0));
-        let gap = if look.border.width > 0.0 {
-            px(FRAME_GAP)
-        } else {
-            px(0.0)
+        // The card's edge: a status that needs attention in full color; otherwise the
+        // configured colors, softened, so the edge reads as glass rather than a stroke.
+        let border_color = match self.attention {
+            Some(color) => hsla(color),
+            None if active => hsla(look.border.active).opacity(0.4),
+            None => hsla(look.border.inactive).opacity(0.6),
         };
-        let border_color = hsla(match self.attention {
-            Some(color) => color,
-            None if active => look.border.active,
-            None => look.border.inactive,
-        });
+        let opaque = look.background_opacity >= 0.99 && self.image.is_none();
 
         let image_layer = self.image.clone().map(|image| {
             let layout = look.image_layout;
@@ -730,8 +794,6 @@ impl Render for TerminalView {
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(background.opacity(look.background_opacity))
-            .p(gap)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_down))
@@ -767,8 +829,10 @@ impl Render for TerminalView {
                     .relative()
                     .size_full()
                     .rounded(radius)
+                    .bg(background.opacity(look.background_opacity))
                     .border(border_width)
                     .border_color(border_color)
+                    .shadow(chrome::card_shadow(opaque))
                     .children(image_layer)
                     .children(tint_layer)
                     .child(grid),

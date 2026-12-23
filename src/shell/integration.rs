@@ -55,6 +55,8 @@ impl ShellKind {
 /// `starship_config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StarshipConfig {
+    /// The user's own config if they have one, else [`Self::Builtin`].
+    Auto,
     /// Fenstr's embedded `starship.toml`.
     Builtin,
     /// The user's own config: `STARSHIP_CONFIG` is left alone.
@@ -118,6 +120,16 @@ fn fish_quote(s: &str) -> String {
 
 /// The command and extra environment to start `shell` with. Without an
 /// [`Integration`] (files could not be written) the shell runs as is.
+/// The user configured starship: `$STARSHIP_CONFIG` names a file, or starship's default
+/// `~/.config/starship.toml` exists.
+fn has_user_starship_config(env_var: &impl Fn(&str) -> Option<String>) -> bool {
+    let set = env_var("STARSHIP_CONFIG").filter(|p| !p.is_empty());
+    let default = env_var("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("{h}/.config/starship.toml"));
+    set.or(default).is_some_and(|p| Path::new(&p).is_file())
+}
+
 pub fn prepare(
     integration: Option<&Integration>,
     mut shell: ShellCommand,
@@ -125,8 +137,10 @@ pub fn prepare(
     env_var: impl Fn(&str) -> Option<String>,
 ) -> (ShellCommand, Vec<(String, String)>) {
     let mut env = Vec::new();
+    let builtin = || integration.map(|i| i.dir.join(STARSHIP_TOML));
     let starship_config = match &prompt.starship_config {
-        StarshipConfig::Builtin => integration.map(|i| i.dir.join(STARSHIP_TOML)),
+        StarshipConfig::Auto if has_user_starship_config(&env_var) => None,
+        StarshipConfig::Auto | StarshipConfig::Builtin => builtin(),
         StarshipConfig::User => None,
         StarshipConfig::Path(p) => Some(p.clone()),
     };
@@ -183,6 +197,42 @@ mod tests {
         use_starship: true,
         starship_config: StarshipConfig::Builtin,
     };
+
+    #[test]
+    fn auto_prefers_the_users_starship_config() {
+        let home = std::env::temp_dir().join(format!("fenstr-starship-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        let home_str = home.to_string_lossy().into_owned();
+        let auto = PromptOptions {
+            use_starship: true,
+            starship_config: StarshipConfig::Auto,
+        };
+        let env_with = |starship: Option<String>| {
+            let home = home_str.clone();
+            move |k: &str| match k {
+                "HOME" => Some(home.clone()),
+                "STARSHIP_CONFIG" => starship.clone(),
+                _ => None,
+            }
+        };
+        let starship_env = |env_var| {
+            let (_, env) = prepare(Some(&integration()), sh("/bin/bash"), &auto, env_var);
+            get(&env, "STARSHIP_CONFIG").map(str::to_owned)
+        };
+
+        // No config of their own: Fenstr's prompt.
+        assert_eq!(
+            starship_env(env_with(None)).as_deref(),
+            Some("/data/fenstr/starship.toml")
+        );
+        // ~/.config/starship.toml exists: left alone.
+        std::fs::write(home.join(".config/starship.toml"), "").unwrap();
+        assert_eq!(starship_env(env_with(None)), None);
+        // $STARSHIP_CONFIG pointing nowhere doesn't count.
+        let missing = home.join("nope.toml").to_string_lossy().into_owned();
+        assert!(starship_env(env_with(Some(missing))).is_some());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     fn sh(program: &str) -> ShellCommand {
         ShellCommand {

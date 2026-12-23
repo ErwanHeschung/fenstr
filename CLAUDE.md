@@ -74,10 +74,11 @@ close/minimize/maximize). Blurred background only works where the compositor sup
 ```
 src/
   main.rs              // app bootstrap, window, global keymap
+  chrome.rs            // window look: translucent surface, terminal card, theme for widgets
   app.rs               // AppState: Vec<TerminalSession>, active index, sidebar visibility
   terminal/
     session.rs         // TerminalSession: PTY + alacritty Term + metadata + status
-    pty.rs             // spawn shell, reader/writer threads, resize
+    pty.rs             // spawn shell, reader/writer threads, resize, /proc process info
     view.rs            // full-size terminal rendering (grid -> GPUI elements)
     view/miniature.rs  // the same rendering scaled down, for thumbnails
     cursor.rs          // cursor interpolation + trail
@@ -89,12 +90,16 @@ src/
     mod.rs             // Status enum + reducer
     socket.rs          // Unix socket server receiving hook events
     osc.rs             // OSC 133 / OSC 7 / OSC 9 / OSC 99 parsing
-    fg_process.rs      // process_group_leader() + /proc inspection
   persist/
     snapshot.rs        // save/restore SessionSnapshot
     restore.rs         // relaunch policy (auto vs "press Enter to rerun")
+  app/
+    persist.rs         // save loop, restore (+ "ask" dialog), close confirmation
+    settings.rs        // title bar settings menu, kitty import question
+    shutdown.rs        // SIGTERM/SIGHUP/SIGINT: quit without saving again
   config/
     kitty_conf.rs      // parser for `key value` lines + `include`
+    kitty_import.rs    // one-time copy of kitty.conf's appearance into fenstr.conf
     theme.rs           // colors, kitty theme loading
     model.rs           // typed Config struct with defaults
   sidebar/
@@ -193,9 +198,11 @@ Injected rc files do, in order:
   command line from `history 1`.
 
 **Starship config:** Fenstr ships an embedded `starship.toml`, written to
-`$XDG_DATA_HOME/fenstr/starship.toml` and used by default, so the prompt always looks good.
-Override with `starship_config <path>`, or `starship_config user` to keep the user's own
-config (no `STARSHIP_CONFIG` override).
+`$XDG_DATA_HOME/fenstr/starship.toml`, so the prompt always looks good. Default
+`starship_config auto`: the user's own config when they have one (`$STARSHIP_CONFIG` names
+a file, or `~/.config/starship.toml` exists), so the prompt matches their other
+terminals; the embedded one otherwise. `builtin` / `user` force one or the other; a path
+uses that file.
 
 PTY env always includes: `TERM=xterm-256color`, `COLORTERM=truecolor`,
 `STARSHIP_CONFIG` (per above), `FENSTR_SESSION_ID`, `FENSTR_SOCKET`.
@@ -231,7 +238,26 @@ struct SessionSnapshot {
     (`tail -f` matches `tail -f x.log`, `vite` matches `vite --port 3000` but not `vitest`).
   - Anything else → pre-fill the command line without executing ("press Enter to rerun").
   - Never auto-run commands that weren't whitelisted or pinned.
-- Restore on startup is an app option (`restore_on_startup yes|no|ask`).
+- Restore on startup is an app option (`restore_on_startup yes|no|ask`, default `ask`:
+  a dialog lists each terminal and what will happen; saving pauses until answered).
+
+Implementation notes (M8):
+- Saved every 2 s when changed, on window close (button, Alt+F4) and when the last
+  terminal is closed (empty session). **Never after SIGTERM/SIGHUP/SIGINT**: at logout or
+  reboot the shells die with the session, and saving then would record them as closed.
+  The file is 0600 (it holds command lines); commands typed with a leading space are
+  not saved.
+- `cwd` comes from `/proc/<shell>/cwd`, falling back to OSC 7 (ignored for other hosts).
+- Auto-run also requires no shell operators (`; & | $ ( ) < >` backquote, newline):
+  `npm run dev && rm -rf x` is only pre-filled, even if pinned. Control characters are
+  stripped; Claude session ids must look like ids.
+- Input is typed once the shell's line editor is ready, i.e. when it turns bracketed
+  paste on (fallback: 1.5 s after the first prompt; 30 s without a prompt for integrated
+  shells, slow rc files; 5 s otherwise). Pre-filling uses bracketed paste, so it never
+  runs; without it, a multi-line command is not pre-filled.
+- `confirm_os_window_close` (default yes; kitty's numbers: 0 = never): asks before
+  closing when a terminal's foreground process isn't its shell.
+- `env_overrides` and `pinned_restart` are only set by editing the session file.
 
 ---
 
@@ -273,6 +299,17 @@ N lines arrive per frame (bulk output must stay fast).
 - Draw Powerline separators and box-drawing characters as vector shapes, not font glyphs
   (avoids seams between prompt segments).
 
+### Window chrome
+One translucent surface (title bar, sidebar, gutters) derived from the palette (background
+darkened, at `background_opacity`); the terminal sits on it as a rounded card with a
+softened border and a faint top highlight. The surface is painted as one path **with a
+hole under the card**: painting it under the card would stack two translucent layers and
+make the terminal more opaque than configured. UI text uses the system sans (Inter,
+Ubuntu Sans… first installed). gpui-component is themed through `Theme::update` (direct
+edits miss the tokens that buttons and dialogs read). Sidebar entries: thumbnail with a
+status pill (Lucide icon + word), title, and a second line with the running command;
+close button only on hover.
+
 ### Thumbnails
 The real rendering, scaled down: the live screen goes through the view's own shaping and
 paint code (text, styles, custom glyphs, cursor, background image + tint), with cell size,
@@ -297,7 +334,7 @@ Must support:
 ```
 # appearance
 font_family               JetBrainsMono Nerd Font Mono
-font_size                 12
+font_size                 12           # points, like kitty (12pt = 16px)
 foreground                #cdd6f4
 background                #1e1e2e
 color0 … color15
@@ -327,8 +364,7 @@ smooth_scroll             no
 restore_on_startup        ask
 restore_auto              npm run dev; pnpm dev; vite; docker compose up; tail -f
 use_starship              yes
-starship_config           builtin      # builtin | user | /path/to/starship.toml
-import_kitty_config       no
+starship_config           auto         # auto | builtin | user | /path/to/starship.toml
 sidebar_width             220
 thumbnail_fps             10
 notify_desktop            yes
@@ -347,8 +383,18 @@ map ctrl+minus            font_decrease
 - Lengths (padding, border): bare number or `Npx` = pixels, `Npt` = points (×4/3).
 - `background_blur` (kitty, radius > 0) requests `WindowBackgroundAppearance::Blurred`.
 - Unknown keys: log a warning, never crash.
-- Optionally read colors/fonts from the user's `~/.config/kitty/kitty.conf` when
-  `import_kitty_config yes`.
+- **Standalone:** Fenstr never reads `kitty.conf` (nor any other app's config, except
+  starship's, which isn't Fenstr's). Instead, on first start, when a kitty.conf exists and
+  Fenstr has no config yet, a dialog offers to import it: font, colors, cursor,
+  transparency, padding, borders, background image are *copied* as a marked block at the
+  top of `fenstr.conf` (followed by the commented defaults for a new file). "Keep
+  Fenstr's defaults" is remembered (`$XDG_STATE_HOME/fenstr/kitty-import-declined`).
+  Importing again (settings menu, or `fenstr config import-kitty`) replaces the block.
+  An old `import_kitty_config` line is ignored, triggers the question, and is removed by
+  the import.
+- Settings are reachable from the title bar (⚙): edit the settings file (created with
+  the commented defaults if missing, opened with `xdg-open`; hot reload applies it),
+  import kitty settings.
 - kitty theme files (`foreground`, `background`, `color0-15`, `cursor`, `selection_*`)
   must load unchanged via `include`.
 

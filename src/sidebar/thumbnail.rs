@@ -87,7 +87,7 @@ impl Thumbnail {
         };
         self.last = Some(Instant::now());
         // Not laid out yet (e.g. after a font change): keep the previous picture.
-        let Some(miniature) = view.read(cx).miniature() else {
+        let Some(miniature) = view.read(cx).miniature(cx) else {
             return;
         };
         if self.miniature.as_ref() != Some(&miniature) {

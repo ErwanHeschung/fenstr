@@ -1,5 +1,7 @@
 mod app;
+mod chrome;
 mod config;
+mod persist;
 mod shell;
 mod sidebar;
 mod status;
@@ -33,6 +35,9 @@ Commands:
   config init   Write the commented default configuration to
                 $XDG_CONFIG_HOME/fenstr/fenstr.conf (never overwrites)
   config path   Print the configuration file path
+  config import-kitty
+                Copy kitty.conf's font, colors and window settings into
+                fenstr.conf (replaces an earlier import)
   hooks install Add Fenstr's hooks to Claude Code's settings.json (backed up
                 first; other hooks are kept), for status badges
   hook          Run by those hooks inside Fenstr terminals (reads stdin)
@@ -54,9 +59,6 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
     Theme::change(ThemeMode::Dark, None, cx);
     // Widgets that use the theme's monospace font get the bundled one too.
     Theme::global_mut(cx).mono_font_family = BUNDLED_FONT_FAMILY.into();
-    // The root surface behind everything stays clear: terminals paint their own
-    // background, with `background_opacity`, and the window must not be opaque beneath.
-    Theme::global_mut(cx).tokens.background = gpui::transparent_black().into();
     terminal::view::init(cx);
 
     let paths = ConfigPaths::detect();
@@ -89,6 +91,8 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
             .ok(),
         None => None,
     };
+    app::shutdown::install(cx);
+    let saved = load_saved_session(&mut loaded);
     let socket = start_hook_socket();
     let first_id = app::new_session_id();
     let session = app::spawn_session(
@@ -96,8 +100,15 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
         integration.as_ref(),
         &first_id,
         socket.as_ref().map(|s| s.server.path()),
+        None,
+        &Default::default(),
     )
     .context("starting the shell")?;
+
+    let kitty_import = paths
+        .as_ref()
+        .filter(|p| config::kitty_import::should_offer(p))
+        .and_then(config::kitty_import::collect);
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -112,17 +123,21 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
     };
     let window = cx.open_window(options, move |window, cx| {
         let app = cx.new(|cx| {
-            FenstrApp::new(
+            let startup = app::Startup {
                 loaded,
                 paths,
                 integration,
                 socket,
-                (session, first_id),
-                window,
-                cx,
-            )
+                first: (session, first_id),
+                saved,
+                kitty_import,
+            };
+            FenstrApp::new(startup, window, cx)
         });
-        cx.new(|cx| Root::new(app, window, cx))
+        // The root surface behind everything stays clear: terminals paint their own
+        // background, with `background_opacity`, and the window must not be opaque
+        // beneath. Only the surface: dialogs keep the theme's opaque background.
+        cx.new(|cx| Root::new(app, window, cx).bg(gpui::transparent_black()))
     });
     cx.spawn(async move |cx| {
         if let Err(e) = window.await {
@@ -132,6 +147,25 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
     })
     .detach();
     Ok(())
+}
+
+/// The session saved last time, unless restoring is off. A broken file is reported and
+/// left alone (it's overwritten by the next save).
+fn load_saved_session(loaded: &mut Loaded) -> Option<persist::snapshot::SavedSession> {
+    if loaded.config.restore_on_startup == config::model::RestoreOnStartup::No {
+        return None;
+    }
+    let path = persist::snapshot::default_path()?;
+    match persist::snapshot::load(&path) {
+        Ok(saved) => saved,
+        Err(e) => {
+            loaded.warnings.push(config::kitty_conf::Warning {
+                location: None,
+                message: format!("previous session not restored: {e}"),
+            });
+            None
+        }
+    }
 }
 
 /// Socket for Claude Code hooks; without it Fenstr still works, minus Claude badges.
@@ -165,6 +199,7 @@ fn run_app() {
 enum ConfigCommand {
     Init,
     Path,
+    ImportKitty,
 }
 
 fn config_command(command: ConfigCommand) -> ExitCode {
@@ -176,6 +211,32 @@ fn config_command(command: ConfigCommand) -> ExitCode {
         ConfigCommand::Path => {
             println!("{}", paths.config_file.display());
             ExitCode::SUCCESS
+        }
+        ConfigCommand::ImportKitty => {
+            let Some(import) = config::kitty_import::collect(&paths) else {
+                eprintln!(
+                    "fenstr: nothing to import from {}",
+                    paths.kitty_file.display()
+                );
+                return ExitCode::FAILURE;
+            };
+            for w in &import.skipped {
+                eprintln!("fenstr: skipped: {w}");
+            }
+            match config::kitty_import::write(&paths, &import) {
+                Ok(path) => {
+                    println!(
+                        "Copied {} settings into {}",
+                        import.settings.len(),
+                        path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("fenstr: cannot write {}: {e}", paths.config_file.display());
+                    ExitCode::FAILURE
+                }
+            }
         }
         ConfigCommand::Init => match load::init_config_file(&paths) {
             Ok(path) => {
@@ -254,6 +315,7 @@ fn main() -> ExitCode {
         }
         ["config", "init"] => config_command(ConfigCommand::Init),
         ["config", "path"] => config_command(ConfigCommand::Path),
+        ["config", "import-kitty"] => config_command(ConfigCommand::ImportKitty),
         ["hooks", "install"] => hooks_install(),
         ["hook"] => {
             status::hooks::run_hook();

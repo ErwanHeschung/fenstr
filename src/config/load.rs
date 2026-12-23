@@ -1,50 +1,23 @@
-//! Locating and loading configuration: built-in defaults, then (opt-in) kitty.conf
-//! appearance settings, then the user's fenstr.conf.
+//! Locating and loading configuration: built-in defaults, then the user's fenstr.conf.
+//! kitty.conf is never read here: its appearance settings are copied into fenstr.conf
+//! once, on request (see `kitty_import.rs`).
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use super::keymap::DEFAULT_KITTY_MOD;
 use super::kitty_conf::{self, Directive, Warning};
-use super::model::{Applied, Config, parse_import_flag, parse_kitty_mod};
+use super::model::{Applied, Config, parse_kitty_mod};
 
 /// The commented default configuration, written by `fenstr config init`.
 pub const DEFAULT_CONF: &str = include_str!("../../assets/default.conf");
-
-/// Settings taken from kitty.conf when `import_kitty_config yes`. Everything else in a
-/// kitty.conf (shortcuts, layouts, kitty behavior) is kitty-specific and skipped.
-fn is_kitty_import_key(key: &str) -> bool {
-    matches!(
-        key,
-        "font_family"
-            | "font_size"
-            | "foreground"
-            | "background"
-            | "cursor"
-            | "cursor_text_color"
-            | "cursor_shape"
-            | "selection_foreground"
-            | "selection_background"
-            | "window_padding_width"
-            | "background_opacity"
-            | "background_blur"
-            | "background_image"
-            | "background_image_layout"
-            | "background_tint"
-            | "window_border_width"
-            | "active_border_color"
-            | "inactive_border_color"
-            | "cursor_trail"
-    ) || key
-        .strip_prefix("color")
-        .is_some_and(|n| n.parse::<u8>().is_ok())
-}
 
 #[derive(Debug, Clone)]
 pub struct ConfigPaths {
     /// `$XDG_CONFIG_HOME/fenstr/fenstr.conf`
     pub config_file: PathBuf,
-    /// `$KITTY_CONFIG_DIRECTORY/kitty.conf` or `$XDG_CONFIG_HOME/kitty/kitty.conf`
+    /// `$KITTY_CONFIG_DIRECTORY/kitty.conf` or `$XDG_CONFIG_HOME/kitty/kitty.conf`, only
+    /// read to import from it.
     pub kitty_file: PathBuf,
 }
 
@@ -85,32 +58,12 @@ fn load_with(paths: &ConfigPaths, read: &dyn Fn(&Path) -> io::Result<String>) ->
     files.extend(user.files.iter().skip(1).cloned());
     let mut config = Config::default();
 
-    // Settings that change how the rest is read; the last occurrence wins.
-    let mut import_kitty = false;
+    // Changes how `map` lines read; the last occurrence wins.
     let mut kitty_mod = DEFAULT_KITTY_MOD.to_owned();
-    for d in &user.directives {
-        let result = match d.key.as_str() {
-            "import_kitty_config" => parse_import_flag(&d.value).map(|v| import_kitty = v),
-            "kitty_mod" => parse_kitty_mod(&d.value).map(|v| kitty_mod = v),
-            _ => Ok(()),
-        };
-        if let Err(message) = result {
-            warnings.push(warning(d, message));
-        }
-    }
-
-    if import_kitty {
-        let kitty = kitty_conf::load_file(&paths.kitty_file, read);
-        warnings.extend(kitty.warnings);
-        files.extend(kitty.files);
-        for d in kitty
-            .directives
-            .iter()
-            .filter(|d| is_kitty_import_key(&d.key))
-        {
-            if let Err(message) = apply(&mut config, d, &kitty_mod) {
-                warnings.push(warning(d, message));
-            }
+    for d in user.directives.iter().filter(|d| d.key == "kitty_mod") {
+        match parse_kitty_mod(&d.value) {
+            Ok(v) => kitty_mod = v,
+            Err(message) => warnings.push(warning(d, message)),
         }
     }
 
@@ -138,7 +91,7 @@ fn load_with(paths: &ConfigPaths, read: &dyn Fn(&Path) -> io::Result<String>) ->
 fn apply(config: &mut Config, d: &Directive, kitty_mod: &str) -> Result<Applied, String> {
     let is_path = match d.key.as_str() {
         "background_image" => !matches!(d.value.as_str(), "" | "none"),
-        "starship_config" => !matches!(d.value.as_str(), "" | "builtin" | "user"),
+        "starship_config" => !matches!(d.value.as_str(), "" | "auto" | "builtin" | "user"),
         _ => false,
     };
     if is_path {
@@ -168,6 +121,25 @@ pub fn init_config_file(paths: &ConfigPaths) -> io::Result<PathBuf> {
         .open(path)?;
     io::Write::write_all(&mut file, DEFAULT_CONF.as_bytes())?;
     Ok(path.clone())
+}
+
+/// The configuration a fenstr.conf with this text gives.
+#[cfg(test)]
+pub fn load_text_for_tests(text: &str) -> Config {
+    let paths = ConfigPaths {
+        config_file: PathBuf::from("/t/fenstr.conf"),
+        kitty_file: PathBuf::from("/t/kitty.conf"),
+    };
+    let text = text.to_owned();
+    let loaded = load_with(&paths, &move |p: &Path| {
+        if p == Path::new("/t/fenstr.conf") {
+            Ok(text.clone())
+        } else {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        }
+    });
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    loaded.config
 }
 
 #[cfg(test)]
@@ -238,42 +210,15 @@ mod tests {
     }
 
     #[test]
-    fn kitty_import_is_opt_in_and_appearance_only() {
-        let kitty = "font_size 15\nforeground #111111\nscrollback_lines 5\nmap ctrl+x new_tab\n\
-                     enabled_layouts splits\ninclude theme.conf\n";
+    fn kitty_conf_is_never_read() {
         let files = [
-            ("/cfg/kitty/kitty.conf", kitty),
-            ("/cfg/kitty/theme.conf", "color1 #222222\n"),
+            ("/cfg/kitty/kitty.conf", "font_size 15\n"),
+            ("/cfg/fenstr/fenstr.conf", "import_kitty_config yes\n"),
         ];
-
-        let off = load_with(&paths(), &fs(&files));
-        assert_eq!(off.config, Config::default());
-
-        let mut with_user = files.to_vec();
-        with_user.push((
-            "/cfg/fenstr/fenstr.conf",
-            "import_kitty_config yes\nfont_size 13\n",
-        ));
-        let on = load_with(&paths(), &fs(&with_user));
-        assert!(on.warnings.is_empty(), "{:?}", on.warnings);
-        assert_eq!(
-            on.config.font_size, 13.0,
-            "fenstr.conf must win over kitty.conf"
-        );
-        assert_eq!(
-            on.config.palette.foreground,
-            super::super::theme::hex(0x111111)
-        );
-        assert_eq!(
-            on.config.palette.indexed[1],
-            super::super::theme::hex(0x222222)
-        );
-        assert_eq!(
-            on.config.scrollback_lines,
-            Config::default().scrollback_lines
-        );
-        assert_eq!(on.config.keymap, Config::default().keymap);
-        assert!(on.files.contains(&PathBuf::from("/cfg/kitty/theme.conf")));
+        let loaded = load_with(&paths(), &fs(&files));
+        assert_eq!(loaded.config, Config::default());
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.files, [PathBuf::from("/cfg/fenstr/fenstr.conf")]);
     }
 
     #[test]

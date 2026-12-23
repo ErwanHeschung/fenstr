@@ -1483,6 +1483,7 @@ dependencies = [
  "portable-pty",
  "serde",
  "serde_json",
+ "signal-hook",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",

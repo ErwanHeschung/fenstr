@@ -11,16 +11,32 @@ use crate::shell::integration::{PromptOptions, StarshipConfig};
 /// Family name of the bundled font (`assets/fonts/`).
 pub const BUNDLED_FONT_FAMILY: &str = "JetBrainsMono Nerd Font Mono";
 
+/// kitty's unit for font sizes (and `Npt` lengths): 1pt = 4/3 px at 96 dpi.
+pub const PX_PER_POINT: f32 = 4.0 / 3.0;
+
 pub const MIN_FONT_SIZE: f32 = 4.0;
 pub const MAX_FONT_SIZE: f32 = 72.0;
 
 /// Keys from later milestones: accepted so documented settings never warn, but not
-/// applied yet.
-const NOT_YET_IMPLEMENTED: &[&str] = &[
-    "confirm_os_window_close",
-    "restore_on_startup",
-    "restore_auto",
+/// applied yet. (Empty since M8; kept for future keys.)
+const NOT_YET_IMPLEMENTED: &[&str] = &[];
+
+/// Commands rerun by themselves when a session is restored (`restore_auto`).
+pub const DEFAULT_RESTORE_AUTO: &[&str] = &[
+    "npm run dev",
+    "pnpm dev",
+    "vite",
+    "docker compose up",
+    "tail -f",
 ];
+
+/// `restore_on_startup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOnStartup {
+    Yes,
+    No,
+    Ask,
+}
 
 /// kitty-only keys that appear in kitty theme files; silently ignored so themes load
 /// unchanged.
@@ -132,6 +148,10 @@ pub struct Config {
     pub sidebar_width: f32,
     /// Most refreshes per second of a sidebar thumbnail.
     pub thumbnail_fps: u32,
+    pub restore_on_startup: RestoreOnStartup,
+    pub restore_auto: Vec<String>,
+    /// Ask before closing the window while programs run in it.
+    pub confirm_close: bool,
     pub keymap: Keymap,
 }
 
@@ -168,11 +188,17 @@ impl Default for Config {
             copy_on_select: false,
             prompt: PromptOptions {
                 use_starship: true,
-                starship_config: StarshipConfig::Builtin,
+                starship_config: StarshipConfig::Auto,
             },
             notify_desktop: true,
             sidebar_width: 220.0,
             thumbnail_fps: 10,
+            restore_on_startup: RestoreOnStartup::Ask,
+            restore_auto: DEFAULT_RESTORE_AUTO
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            confirm_close: true,
             keymap: Keymap::default(),
         }
     }
@@ -211,7 +237,7 @@ fn parse_f32(value: &str, min: f32, max: f32) -> Result<f32, String> {
 /// A length in pixels: a bare number or `Npx`, or `Npt` (kitty's unit, 1pt = 4/3 px).
 fn parse_length(value: &str, min: f32, max: f32) -> Result<f32, String> {
     let px = match value.strip_suffix("pt") {
-        Some(pt) => parse_f32(pt, min * 0.75, max * 0.75)? * 4.0 / 3.0,
+        Some(pt) => parse_f32(pt, min / PX_PER_POINT, max / PX_PER_POINT)? * PX_PER_POINT,
         None => parse_f32(value.strip_suffix("px").unwrap_or(value), min, max)?,
     };
     Ok(px)
@@ -355,10 +381,37 @@ impl Config {
             }
             "use_starship" => self.prompt.use_starship = parse_bool(value)?,
             "notify_desktop" => self.notify_desktop = parse_bool(value)?,
+            "restore_on_startup" => {
+                self.restore_on_startup = match value {
+                    "ask" => RestoreOnStartup::Ask,
+                    v => match parse_bool(v) {
+                        Ok(true) => RestoreOnStartup::Yes,
+                        Ok(false) => RestoreOnStartup::No,
+                        Err(_) => return Err(format!("expected yes, no or ask, got `{value}`")),
+                    },
+                };
+            }
+            // `none` (or nothing) empties the list.
+            "restore_auto" => {
+                self.restore_auto = value
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "none")
+                    .map(str::to_owned)
+                    .collect();
+            }
+            // kitty takes a count (0 = never ask); any other number asks when programs run.
+            "confirm_os_window_close" => {
+                self.confirm_close = match value.parse::<i32>() {
+                    Ok(n) => n != 0,
+                    Err(_) => parse_bool(value)?,
+                };
+            }
             // The loader has already made a path absolute.
             "starship_config" => {
                 self.prompt.starship_config = match value {
-                    "" | "builtin" => StarshipConfig::Builtin,
+                    "" | "auto" => StarshipConfig::Auto,
+                    "builtin" => StarshipConfig::Builtin,
                     "user" => StarshipConfig::User,
                     path => StarshipConfig::Path(PathBuf::from(path)),
                 }
@@ -372,7 +425,9 @@ impl Config {
                 }
             }
             // Consumed by the loader before directives are applied.
-            "kitty_mod" | "import_kitty_config" => {}
+            "kitty_mod" => {}
+            // Replaced by a one-time import (kitty_import.rs); still in older files.
+            "import_kitty_config" => return Ok(Applied::Ignored),
             _ => {
                 if self.palette.set(key, value)? {
                     return Ok(Applied::Set);
@@ -394,10 +449,6 @@ impl Config {
 pub fn parse_kitty_mod(value: &str) -> Result<String, String> {
     super::keymap::KeyCombo::parse(&format!("{value}+a"), DEFAULT_KITTY_MOD)?;
     Ok(value.to_owned())
-}
-
-pub fn parse_import_flag(value: &str) -> Result<bool, String> {
-    parse_bool(value)
 }
 
 #[cfg(test)]
@@ -469,6 +520,23 @@ mod tests {
     }
 
     #[test]
+    fn restore_settings() {
+        let mut c = Config::default();
+        assert_eq!(c.restore_on_startup, RestoreOnStartup::Ask);
+        apply(&mut c, "restore_on_startup", "yes").unwrap();
+        assert_eq!(c.restore_on_startup, RestoreOnStartup::Yes);
+        assert!(apply(&mut c, "restore_on_startup", "maybe").is_err());
+        apply(&mut c, "restore_auto", "cargo watch ; make serve;").unwrap();
+        assert_eq!(c.restore_auto, ["cargo watch", "make serve"]);
+        apply(&mut c, "restore_auto", "none").unwrap();
+        assert!(c.restore_auto.is_empty());
+        apply(&mut c, "confirm_os_window_close", "0").unwrap();
+        assert!(!c.confirm_close);
+        apply(&mut c, "confirm_os_window_close", "-1").unwrap();
+        assert!(c.confirm_close);
+    }
+
+    #[test]
     fn padding_accepts_points() {
         let mut c = Config::default();
         apply(&mut c, "window_padding_width", "6pt 3px").unwrap();
@@ -479,10 +547,6 @@ mod tests {
     #[test]
     fn classifies_other_keys() {
         let mut c = Config::default();
-        assert_eq!(
-            apply(&mut c, "restore_on_startup", "ask"),
-            Ok(Applied::NotYetImplemented)
-        );
         assert_eq!(
             apply(&mut c, "active_tab_foreground", "#000000"),
             Ok(Applied::Ignored)

@@ -1,132 +1,178 @@
-//! Sidebar listing the terminals: a live thumbnail each, with its status badge. Shown
-//! with ≥ 2 terminals.
+//! Sidebar listing the terminals, shown with ≥ 2 terminals. Each entry is a live
+//! thumbnail, with the terminal's status as a badge in its corner, then the title and
+//! a quieter second line (running command or directory). It sits on the window's
+//! chrome: no background of its own.
 
 pub mod thumbnail;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, Hsla, Pixels, SharedString, div};
+use gpui::{AnyElement, Context, Entity, FontWeight, Hsla, Pixels, SharedString, div, px};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::spinner::Spinner;
-use gpui_component::{ActiveTheme, IconName, Sizable};
+use gpui_component::{Icon, Sizable};
+use gpui_kit_assets::IconName;
 
 use crate::app::FenstrApp;
-use crate::config::model::BUNDLED_FONT_FAMILY;
+use crate::chrome::Chrome;
 use crate::status::Status;
 use thumbnail::Thumbnail;
 
+const THUMB_RADIUS: f32 = 7.0;
+
 pub struct SidebarEntry {
     pub title: SharedString,
+    pub subtitle: Option<SharedString>,
     pub thumbnail: Entity<Thumbnail>,
     pub active: bool,
     pub status: Status,
-    /// Color of the status (badge, and border when it needs attention).
+    /// Color of the status (badge, and ring when it needs attention).
     pub color: Option<Hsla>,
 }
 
-fn badge(status: Status, color: Hsla) -> Option<AnyElement> {
-    let glyph = |text: String| {
-        div()
-            .font_family(BUNDLED_FONT_FAMILY)
-            .text_xs()
-            .text_color(color)
-            .whitespace_nowrap()
-            .child(text)
-            .into_any_element()
-    };
-    Some(match status {
+/// The status as a small pill: icon (or spinner) and a word.
+fn badge(status: Status, color: Hsla, chrome: &Chrome) -> Option<AnyElement> {
+    let (icon, label): (Option<IconName>, SharedString) = match status {
         Status::Idle => return None,
-        Status::Processing => Spinner::new().color(color).xsmall().into_any_element(),
-        Status::Awaiting => glyph("\u{f0f3}".into()), // bell
-        Status::Error(code) => glyph(format!("\u{2718} {code}")),
-        Status::Done => glyph("\u{2714}".into()),
-    })
+        Status::Processing => (None, "Running".into()),
+        Status::Awaiting => (Some(IconName::Bell), "Waiting".into()),
+        Status::Error(code) => (Some(IconName::TriangleAlert), format!("Exit {code}").into()),
+        Status::Done => (Some(IconName::Check), "Done".into()),
+    };
+    let mark: AnyElement = match icon {
+        Some(icon) => Icon::new(icon)
+            .size(px(11.0))
+            .text_color(color)
+            .into_any_element(),
+        None => Spinner::new().color(color).xsmall().into_any_element(),
+    };
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(18.0))
+            .px(px(6.0))
+            .rounded_full()
+            .bg(chrome.raised.opacity(0.92))
+            .border_1()
+            .border_color(color.opacity(0.35))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color)
+            .child(mark)
+            .child(label)
+            .into_any_element(),
+    )
 }
 
 pub fn render(
     entries: Vec<SidebarEntry>,
+    chrome: &Chrome,
     width: Pixels,
     cx: &mut Context<FenstrApp>,
 ) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let (bg, border, accent, accent_fg, fg, muted) = (
-        theme.sidebar,
-        theme.sidebar_border,
-        theme.sidebar_accent,
-        theme.sidebar_accent_foreground,
-        theme.sidebar_foreground,
-        theme.muted_foreground,
-    );
-
     let items = entries.into_iter().enumerate().map(|(i, entry)| {
-        let attention = (!entry.active && entry.status.needs_attention())
+        let group: SharedString = format!("terminal-entry-{i}").into();
+        let attention = (entry.status.needs_attention() && !entry.active)
             .then_some(entry.color)
             .flatten();
-        let badge = entry.color.and_then(|c| badge(entry.status, c));
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .pl_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(SharedString::from((i + 1).to_string())),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_sm()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(entry.title),
-            )
-            .child(
-                Button::new(("close-terminal", i))
-                    .icon(IconName::Close)
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Close terminal (Ctrl+Shift+W)")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_terminal(i, window, cx);
-                    })),
-            );
+        // Active: accent outline. Needs attention: its status color, thicker (it is
+        // what the eye should land on). Otherwise a hairline that brightens on hover.
+        let (edge, edge_width) = match (attention, entry.active) {
+            (Some(color), _) => (color, px(1.5)),
+            (None, true) => (chrome.accent.opacity(0.9), px(1.5)),
+            (None, false) => (chrome.hairline, px(1.0)),
+        };
+        let badge = entry.color.and_then(|c| badge(entry.status, c, chrome));
+
         let preview = div()
             .relative()
-            .rounded_sm()
+            .rounded(px(THUMB_RADIUS))
             .overflow_hidden()
+            .border(edge_width)
+            .border_color(edge)
+            .when(!entry.active && attention.is_none(), |d| {
+                d.group_hover(group.clone(), |s| {
+                    s.border_color(chrome.muted.opacity(0.45))
+                })
+            })
             .child(entry.thumbnail)
-            .children(badge.map(|badge| {
+            .children(
+                badge.map(|badge| div().absolute().bottom(px(5.0)).right(px(5.0)).child(badge)),
+            );
+
+        let text = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(2.0))
+            .child(
                 div()
-                    .absolute()
-                    .top_1()
-                    .right_1()
                     .flex()
-                    .items_center()
-                    .px_1()
-                    .rounded_sm()
-                    .bg(bg.opacity(0.85))
-                    .child(badge)
-            }));
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(if entry.active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if entry.active {
+                                chrome.text
+                            } else {
+                                chrome.text.opacity(0.85)
+                            })
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(entry.title),
+                    )
+                    .children(entry.subtitle.map(|sub| {
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(chrome.muted)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(sub)
+                    })),
+            )
+            .child(
+                // Only on hover, so the list stays calm.
+                div()
+                    .flex_shrink_0()
+                    .opacity(0.0)
+                    .group_hover(group.clone(), |s| s.opacity(1.0))
+                    .child(
+                        Button::new(("close-terminal", i))
+                            .icon(gpui_component::IconName::Close)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Close terminal (Ctrl+Shift+W)")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_terminal(i, window, cx);
+                            })),
+                    ),
+            );
+
         div()
             .id(("terminal-entry", i))
+            .group(group)
             .flex()
             .flex_col()
-            .gap_1()
-            .p_1()
-            .rounded_md()
-            .border_1()
-            .border_color(attention.unwrap_or(gpui::transparent_black()))
+            .gap(px(6.0))
+            .p(px(4.0))
+            .rounded(px(THUMB_RADIUS + 4.0))
             .cursor_pointer()
-            .text_color(fg)
-            .when(entry.active, |d| d.bg(accent).text_color(accent_fg))
-            .hover(|s| s.bg(accent))
+            .when(entry.active, |d| d.bg(chrome.selected))
+            .when(!entry.active, |d| d.hover(|s| s.bg(chrome.hover)))
             .on_click(cx.listener(move |this, _, window, cx| this.activate(i, window, cx)))
-            .child(header)
             .child(preview)
+            .child(text)
     });
 
     div()
@@ -136,11 +182,7 @@ pub fn render(
         .flex_shrink_0()
         .w(width)
         .h_full()
-        .p_1()
-        .gap_1()
-        .bg(bg)
-        .border_r_1()
-        .border_color(border)
+        .gap(px(4.0))
         .overflow_y_scroll()
         .children(items)
 }

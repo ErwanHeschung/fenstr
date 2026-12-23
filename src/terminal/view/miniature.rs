@@ -141,9 +141,10 @@ impl Miniature {
 }
 
 impl TerminalView {
-    /// `None` until the view has been laid out once (its cell size is unknown before).
-    pub fn miniature(&self) -> Option<Miniature> {
-        let metrics = self.metrics?;
+    pub fn miniature(&self, cx: &gpui::App) -> Option<Miniature> {
+        let metrics = self
+            .metrics
+            .unwrap_or_else(|| super::cell_metrics(&self.look, cx));
         let Look {
             font,
             font_size,
