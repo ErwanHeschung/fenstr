@@ -74,7 +74,7 @@ close/minimize/maximize). Blurred background only works where the compositor sup
 ```
 src/
   main.rs              // app bootstrap, window, global keymap
-  gpu.rs               // keeps a sleeping secondary GPU asleep at startup
+  gpu.rs               // trims GPU drivers in Fenstr's process: sleeping/absent GPUs, GL
   chrome.rs            // window look: translucent surface, terminal card, theme for widgets
   app.rs               // AppState: Vec<TerminalSession>, active index, sidebar visibility
   terminal/
@@ -154,7 +154,17 @@ entry, which is how GNOME (Wayland) finds the icon.
 - **Startup:** GPUI enumerates every Vulkan device; on a laptop that wakes a suspended
   discrete GPU (~1.5 s, 2 s → 0.24 s without it). `gpu.rs` sets
   `VK_LOADER_DRIVERS_DISABLE` for sleeping, non-boot GPUs in Fenstr's own process only
-  (stripped from terminals; a value the user set is left alone).
+  (stripped from terminals; a value the user set is left alone). The same variable
+  leaves out the Vulkan drivers of hardware that isn't there (asahi, radeon, virtio…
+  on an Intel laptop; llvmpipe is kept as a fallback), and when every awake GPU is
+  Intel/AMD/NVIDIA-proprietary with its Vulkan driver installed, EGL gets no vendor
+  (`__EGL_VENDOR_LIBRARY_FILENAMES=/dev/null`): GPUI asks wgpu for Vulkan *and* GL and
+  would initialize GL for nothing. Together: 143 → 118 MB resident, GPU chosen 21 ms
+  sooner. nouveau keeps GL (NVK doesn't drive pre-Turing cards).
+- **Cursor trail** costs ~34 ms of CPU per jump (~40 frames, each mostly GPUI's own
+  frame work: the grid is ~0.35 ms of it). Splitting the cursor into its own layer
+  would need bg / cursor / text as three cached views (the cursor goes between
+  backgrounds and text): not worth it.
 - **OSC scanner:** skips chunks without `ESC ]` (otherwise it costs 40% of alacritty's
   parsing on escape-heavy output); a test checks every split of a stream gives the same
   events.
