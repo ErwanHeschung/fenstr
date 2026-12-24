@@ -2,7 +2,7 @@
 //! when it is whitelisted (`restore_auto`) or pinned; anything else is typed at the
 //! prompt without being run, so pressing Enter reruns it.
 
-use super::snapshot::SessionSnapshot;
+use super::snapshot::{SavedSession, SessionSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -44,6 +44,15 @@ pub fn plan(snapshot: &SessionSnapshot, restore_auto: &[String]) -> Action {
     } else {
         Action::Prefill(command)
     }
+}
+
+/// Restoring would bring something back beyond plain shells: a command or a Claude
+/// session in at least one terminal. Otherwise there's nothing to ask about.
+pub fn has_work(session: &SavedSession, restore_auto: &[String]) -> bool {
+    session
+        .terminals
+        .iter()
+        .any(|t| plan(t, restore_auto) != Action::None)
 }
 
 /// `entry` is a word-boundary prefix of `command`: `tail -f` matches `tail -f x.log`,
@@ -138,6 +147,24 @@ mod tests {
             command: Some(command.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn plain_shells_are_not_worth_asking_about() {
+        let shell = |dir: &str| SessionSnapshot {
+            cwd: Some(dir.into()),
+            ..Default::default()
+        };
+        let idle = SavedSession::new(vec![shell("/home/u"), shell("/home/u/project")], 0);
+        assert!(!has_work(&idle, &auto()));
+        assert!(!has_work(&SavedSession::new(Vec::new(), 0), &auto()));
+
+        let mut busy = idle.clone();
+        busy.terminals.push(running("htop"));
+        assert!(has_work(&busy, &auto()));
+        let mut claude = idle;
+        claude.terminals[1].claude_session_id = Some("0b5c3f9e-5d6a-4c1e-9f0a-2a7c1e4b8d21".into());
+        assert!(has_work(&claude, &auto()));
     }
 
     #[test]

@@ -275,6 +275,8 @@ struct SessionSnapshot {
   - Never auto-run commands that weren't whitelisted or pinned.
 - Restore on startup is an app option (`restore_on_startup yes|no|ask`, default `ask`:
   a dialog lists each terminal and what will happen; saving pauses until answered).
+  No question when there's nothing to bring back: every saved terminal was a plain
+  shell (no command, no Claude session) → start fresh.
 
 Implementation notes (M8):
 - Saved every 2 s when changed, on window close (button, Alt+F4) and when the last

@@ -153,6 +153,8 @@ impl FenstrApp {
         match self.config.restore_on_startup {
             RestoreOnStartup::No => {}
             RestoreOnStartup::Yes => self.restore(saved, window, cx),
+            // Only shells were open: nothing worth a question, start fresh.
+            RestoreOnStartup::Ask if !restore::has_work(&saved, &self.config.restore_auto) => {}
             RestoreOnStartup::Ask => {
                 self.saver.paused = true;
                 // Dialogs live in Root, which exists after the first frame.
