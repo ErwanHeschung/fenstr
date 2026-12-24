@@ -137,6 +137,7 @@ scripts/
   release.yml          // tag vX.Y.Z (= Cargo.toml version): tests, tarball, .deb, SHA256SUMS,
                        // GitHub release. Built on ubuntu-22.04 (glibc 2.35) for older distros
 docs/images/           // README visuals (real captures, see "README visuals" below)
+docs/media/            // fenstr-trailer.mp4 (48 s), linked from the README through docs/images/trailer.webp
 ```
 
 **Release:** bump `version` in `Cargo.toml`, commit, push a tag `v<version>`. The `.deb`
@@ -156,6 +157,11 @@ keys (search, hover, overview) were driven by temporary env-var hooks, removed a
 The visualizer animation is `ffmpeg -f x11grab -window_id … -draw_mouse 0` saved as raw
 (the alpha byte survives), composed per frame, encoded with `libwebp_anim`; the sound is
 a synthesized song piped in place of `pw-record`, nothing is played.
+The trailer (`docs/media`) uses the same real windows, filmed in a hidden Xephyr (`-noreset`,
+`_GTK_FRAME_EXTENTS` advertised on its root so gpui draws its decorations) where XTEST input
+is safe; a demo `agent` script drives the badges through `fenstr hook`. The footage is laid
+out in 3D by an HTML/CSS timeline rendered frame by frame in headless Chrome, never enlarged
+past its own pixels.
 
 **Logo:** two glassy terminal cards, the front one with `>_` (Catppuccin blue → mauve →
 pink), on a dark rounded square like GNOME icons; the front card is opaque so depth reads

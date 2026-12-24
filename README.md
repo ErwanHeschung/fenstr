@@ -19,7 +19,7 @@ and a badge that says which one is working, waiting for you, failed or is done.
 [![Status: experimental](https://img.shields.io/badge/status-experimental-orange)](#readme-top)
 [![License: MIT](https://img.shields.io/badge/License-MIT-A374F5.svg)](LICENSE)
 
-[Features](#features) · [Performance](#performance) · [Getting Started](#getting-started) · [Usage](#usage) · [Configuration](#configuration) · [Architecture](#architecture)
+[Trailer](#why-fenstr) · [Features](#features) · [Performance](#performance) · [Getting Started](#getting-started) · [Usage](#usage) · [Configuration](#configuration) · [Architecture](#architecture)
 
 <br />
 
@@ -41,6 +41,12 @@ Fenstr keeps one terminal on screen, full size. The others live in a sidebar as 
 their screens, each with a badge fed by Claude Code's hooks and by the shell itself. The title bar counts
 what needs you, and one shortcut takes you there. Close the laptop, reboot, and your terminals come back
 where they were.
+
+<p align="center">
+  <a href="docs/media/fenstr-trailer.mp4"><img src="docs/images/trailer.webp" alt="Fenstr trailer, 48 seconds: four agents in four windows, one silently waiting for an answer, then all of them live in one Fenstr window" width="100%" /></a>
+  <br />
+  <sub>▶ <a href="docs/media/fenstr-trailer.mp4">Watch the 48-second trailer</a></sub>
+</p>
 
 ## Features
 
