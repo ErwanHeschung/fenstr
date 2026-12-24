@@ -2,6 +2,12 @@
 name = "fenstr"
 version = "0.1.0"
 edition = "2024"
+description = "A light, GPU-rendered terminal for Linux with live previews of every terminal and status badges for Claude Code"
+license = "MIT"
+repository = "https://github.com/ErwanHeschung/fenstr"
+readme = "README.md"
+keywords = ["terminal", "terminal-emulator", "gpui", "claude-code", "linux"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 alacritty_terminal = "0.26"
@@ -23,3 +29,28 @@ thiserror = "2.0.21"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v4"] }
+
+# `cargo deb` (release workflow): the binary, the desktop entry and the icons.
+[package.metadata.deb]
+maintainer = "Erwan Heschung"
+section = "x11"
+priority = "optional"
+extended-description = """\
+Fenstr opens as one plain terminal. With a second one, a sidebar shows a live preview \
+of each terminal with a status badge (working, waiting for you, failed, done), fed by \
+Claude Code hooks and shell integration. Sessions come back after a reboot."""
+depends = "$auto, libvulkan1, libwayland-client0"
+recommends = "mesa-vulkan-drivers | vulkan-icd, starship, pipewire-bin, xdg-utils, libnotify-bin"
+assets = [
+    ["target/release/fenstr", "usr/bin/", "755"],
+    ["assets/fenstr.desktop", "usr/share/applications/", "644"],
+    ["assets/logo/fenstr.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["assets/logo/png/fenstr-16.png", "usr/share/icons/hicolor/16x16/apps/fenstr.png", "644"],
+    ["assets/logo/png/fenstr-24.png", "usr/share/icons/hicolor/24x24/apps/fenstr.png", "644"],
+    ["assets/logo/png/fenstr-32.png", "usr/share/icons/hicolor/32x32/apps/fenstr.png", "644"],
+    ["assets/logo/png/fenstr-48.png", "usr/share/icons/hicolor/48x48/apps/fenstr.png", "644"],
+    ["assets/logo/png/fenstr-64.png", "usr/share/icons/hicolor/64x64/apps/fenstr.png", "644"],
+    ["assets/logo/png/fenstr-128.png", "usr/share/icons/hicolor/128x128/apps/fenstr.png", "644"],
+    ["assets/logo/png/fenstr-256.png", "usr/share/icons/hicolor/256x256/apps/fenstr.png", "644"],
+    ["assets/logo/png/fenstr-512.png", "usr/share/icons/hicolor/512x512/apps/fenstr.png", "644"],
+]

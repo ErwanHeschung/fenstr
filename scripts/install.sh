@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Installs Fenstr for the current user (no sudo): the release binary in ~/.local/bin,
+# built from source or taken from a release tarball,
 # the desktop entry and the icons under ~/.local/share. `--uninstall` removes them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -25,9 +26,15 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-cargo build --release
+# From a source checkout, build; from a release tarball, the binary is next to us.
+if [ -f Cargo.toml ]; then
+    cargo build --release
+    binary=target/release/fenstr
+else
+    binary=fenstr
+fi
 # `install` replaces the file instead of writing into it: safe while Fenstr runs.
-install -Dm755 target/release/fenstr "$bin_dir/fenstr"
+install -Dm755 "$binary" "$bin_dir/fenstr"
 mkdir -p "$apps"
 sed "s|^Exec=.*|Exec=$bin_dir/fenstr|" assets/fenstr.desktop >"$apps/fenstr.desktop"
 install -Dm644 assets/logo/fenstr.svg "$icons/scalable/apps/fenstr.svg"
