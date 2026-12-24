@@ -491,14 +491,29 @@ impl FenstrApp {
                 self.terminals.activate_prev();
                 self.after_switch(window, cx);
             }
-            Action::Copy => {
-                if let Some(entry) = self.terminals.active() {
+            Action::Copy | Action::Paste => {
+                let Some(entry) = self.terminals.active() else {
+                    return;
+                };
+                // In the search field, they act on the field.
+                if entry.view.read(cx).search_focused(window, cx) {
+                    if action == Action::Copy {
+                        window.dispatch_action(Box::new(gpui_component::input::Copy), cx);
+                    } else {
+                        window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+                    }
+                } else if action == Action::Copy {
                     entry.view.update(cx, |view, cx| view.copy(cx));
+                } else {
+                    entry.view.update(cx, |view, cx| view.paste(cx));
                 }
             }
-            Action::Paste => {
+            Action::Search => {
+                self.set_overview(false, cx);
                 if let Some(entry) = self.terminals.active() {
-                    entry.view.update(cx, |view, cx| view.paste(cx));
+                    entry
+                        .view
+                        .update(cx, |view, cx| view.open_search(window, cx));
                 }
             }
             Action::FontIncrease => self.change_font_size(1.0, cx),

@@ -32,7 +32,9 @@ use crate::persist::restore::{self, Action};
 use crate::status::osc::ShellEvent;
 use crate::terminal::pty::ProcessInfo;
 
+mod link_hover;
 pub mod miniature;
+mod search_bar;
 
 /// Smooth scroll: decay rate per second of the remaining offset.
 const SCROLL_SPEED: f32 = 18.0;
@@ -129,6 +131,9 @@ struct Look {
     motion: CursorMotion,
     smooth_scroll: bool,
     copy_on_select: bool,
+    /// Search matches, and the current one.
+    search_colors: (Rgb, Rgb),
+    open_file_with: String,
     /// The app draws the background under the card (see [`TerminalView::backdrop`]).
     backdrop_outside: bool,
 }
@@ -150,6 +155,8 @@ impl Look {
             backdrop_outside: config.audio_visualizer,
             smooth_scroll: config.smooth_scroll,
             copy_on_select: config.copy_on_select,
+            search_colors: (config.palette.color(3), config.palette.color(11)),
+            open_file_with: config.open_file_with.clone(),
         }
     }
 }
@@ -177,6 +184,15 @@ pub struct TerminalView {
     /// The prompt the last jump showed (an id from [`prompts`]), until you type or
     /// scroll: the next jump goes on from it, copying takes its command's output.
     shown_prompt: Option<String>,
+    search: Option<search_bar::SearchBar>,
+    /// The link under the pointer (underlined; ctrl+click opens it).
+    hovered_link: Option<crate::terminal::links::Link>,
+    /// Ctrl is held: the link is in the accent color, the pointer a hand.
+    link_ctrl: bool,
+    /// The cell last looked at for a link (looked again only when it changes).
+    hover_cell: Option<(usize, usize)>,
+    /// Where the pointer last was over the terminal (ctrl pressed without moving).
+    last_mouse: Option<Point<Pixels>>,
     /// What to type once the shell is ready (restored session).
     pending: Option<Action>,
     prompt_seen: bool,
@@ -244,6 +260,11 @@ impl TerminalView {
             last_mouse_cell: None,
             scroll_remainder: 0.0,
             shown_prompt: None,
+            search: None,
+            hovered_link: None,
+            link_ctrl: false,
+            hover_cell: None,
+            last_mouse: None,
             pending: None,
             prompt_seen: false,
             _pending_timer: None,
@@ -330,6 +351,10 @@ impl TerminalView {
                 self.stop_scroll_animation();
                 self.session.clear_dirty();
                 self.send_pending(false);
+                // The text under an underlined link may have changed.
+                if self.hovered_link.is_some() {
+                    self.hover_link(self.last_mouse, self.link_ctrl, true, cx);
+                }
                 cx.notify();
             }
             SessionEvent::Title(title) => cx.emit(TerminalViewEvent::TitleChanged(title)),
@@ -411,7 +436,11 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed in the search bar bubble up here: they aren't for the shell.
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
         let ks = &event.keystroke;
         // Super/Logo combinations belong to the desktop.
         if ks.modifiers.platform {
@@ -604,6 +633,11 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Ctrl+click on a link opens it (even in programs that take the mouse).
+        if event.modifiers.control && self.open_link_at(event.position, cx) {
+            self.focus_handle.focus(window, cx);
+            return;
+        }
         if self.press(event, window, cx) {
             return;
         }
@@ -625,6 +659,8 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.last_mouse = Some(event.position);
+        self.hover_link(Some(event.position), event.modifiers.control, false, cx);
         if !self.selecting {
             if self.mouse_held.is_some() || self.reports_mouse(&event.modifiers) {
                 let button = self.mouse_held.unwrap_or(mouse::Button::None);
@@ -705,6 +741,10 @@ struct Prepared {
     /// Screen rows of the prompt a jump showed (first, count), marked in the margin.
     prompt_mark: Option<(usize, usize)>,
     prompt_mark_color: Hsla,
+    search_colors: (Hsla, Hsla),
+    /// Cells of the hovered link (screen rows), underlined.
+    link_underline: Vec<(i32, std::ops::RangeInclusive<usize>)>,
+    link_color: Hsla,
     /// While scrolling, rows are clipped so they don't slide over the padding.
     clip: Option<Bounds<Pixels>>,
 }
@@ -745,6 +785,17 @@ impl Render for TerminalView {
 
         let shown_prompt = self.shown_prompt.clone();
         let prompt_mark_color = hsla(look.border.active);
+        let search_colors = (hsla(look.search_colors.0), hsla(look.search_colors.1));
+        let link_color = if self.link_ctrl {
+            prompt_mark_color
+        } else {
+            prompt_mark_color.opacity(0.55)
+        };
+        let link_cells = self
+            .hovered_link
+            .as_ref()
+            .map(|l| l.cells.clone())
+            .unwrap_or_default();
         let grid = canvas(
             move |bounds, window, _| {
                 let grid = grid_size(bounds, padding, metrics);
@@ -802,6 +853,15 @@ impl Render for TerminalView {
                         .as_deref()
                         .and_then(|id| session.prompt_rows(id)),
                     prompt_mark_color,
+                    search_colors,
+                    link_color,
+                    link_underline: {
+                        let offset = session.display_offset() as i32;
+                        link_cells
+                            .iter()
+                            .map(|(line, cols)| (line.0 + offset, cols.clone()))
+                            .collect()
+                    },
                     clip,
                 }
             },
@@ -815,6 +875,15 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .size_full()
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_link_modifiers))
+            .when(self.hovered_link.is_some() && self.link_ctrl, |d| {
+                d.cursor_pointer()
+            })
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.end_link_hover(cx);
+                }
+            }))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_down))
@@ -857,7 +926,9 @@ impl Render for TerminalView {
                     .shadow(chrome::card_shadow(opaque))
                     .children(image_layer)
                     .children(tint_layer)
-                    .child(grid),
+                    .child(grid)
+                    .children(self.search_bar(cx))
+                    .children(self.link_hint(cx)),
             )
     }
 }
@@ -1124,6 +1195,9 @@ fn paint_layers(prepared: Prepared, window: &mut Window, cx: &mut App) {
         trail,
         prompt_mark,
         prompt_mark_color,
+        search_colors,
+        link_underline,
+        link_color,
         clip: _,
     } = prepared;
     let (w, h) = (metrics.width, metrics.height);
@@ -1151,6 +1225,34 @@ fn paint_layers(prepared: Prepared, window: &mut Window, cx: &mut App) {
             let bounds = Bounds::new(cell_origin(row, start), size(w * (col - start) as f32, h));
             window.paint_quad(fill(bounds, hsla(bg)));
         }
+    }
+
+    // Search matches: a wash over the cells (text stays readable); the current one
+    // stronger, with an outline.
+    for hl in &snapshot.highlights {
+        let cols = (hl.cols.end() - hl.cols.start() + 1) as f32;
+        let bounds = Bounds::new(cell_origin(hl.row, *hl.cols.start()), size(w * cols, h));
+        if hl.current {
+            window.paint_quad(
+                fill(bounds, search_colors.1.opacity(0.45))
+                    .border_widths(px(1.0))
+                    .border_color(search_colors.1)
+                    .corner_radii(px(2.0)),
+            );
+        } else {
+            window.paint_quad(fill(bounds, search_colors.0.opacity(0.28)).corner_radii(px(2.0)));
+        }
+    }
+
+    // The hovered link: underlined (accent color while ctrl is held).
+    for (row, cols) in &link_underline {
+        let count = (cols.end() - cols.start() + 1) as f32;
+        let origin = cell_origin(*row, *cols.start());
+        let bounds = Bounds::new(
+            point(origin.x, origin.y + h - px(2.0)),
+            size(w * count, px(1.0)),
+        );
+        window.paint_quad(fill(bounds, link_color));
     }
 
     // The prompt a jump showed: a short bar in the left padding, beside its lines.

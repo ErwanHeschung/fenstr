@@ -145,6 +145,9 @@ pub struct Config {
     pub prompt: PromptOptions,
     /// Desktop notification when a terminal you aren't looking at needs you.
     pub notify_desktop: bool,
+    /// How ctrl+click opens a file: `auto` (an installed editor at the line, else the
+    /// default app), or a command with `{file}`, `{line}`, `{col}`.
+    pub open_file_with: String,
     pub sidebar_width: f32,
     /// Most refreshes per second of a sidebar thumbnail.
     pub thumbnail_fps: u32,
@@ -194,6 +197,7 @@ impl Default for Config {
                 starship_config: StarshipConfig::Auto,
             },
             notify_desktop: true,
+            open_file_with: "auto".into(),
             sidebar_width: 220.0,
             thumbnail_fps: 4,
             audio_visualizer: false,
@@ -386,6 +390,7 @@ impl Config {
             }
             "use_starship" => self.prompt.use_starship = parse_bool(value)?,
             "notify_desktop" => self.notify_desktop = parse_bool(value)?,
+            "open_file_with" => self.open_file_with = value.trim().to_owned(),
             "restore_on_startup" => {
                 self.restore_on_startup = match value {
                     "ask" => RestoreOnStartup::Ask,

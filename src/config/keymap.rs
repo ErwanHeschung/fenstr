@@ -25,6 +25,8 @@ pub enum Action {
     CopyLastCommandOutput,
     /// Every terminal as a large live preview, to pick one.
     Overview,
+    /// Find text in the terminal's history.
+    Search,
 }
 
 impl Action {
@@ -45,6 +47,7 @@ impl Action {
             "next_prompt" => Self::NextPrompt,
             "copy_last_command_output" => Self::CopyLastCommandOutput,
             "overview" => Self::Overview,
+            "search" | "search_scrollback" => Self::Search,
             _ => return None,
         })
     }
@@ -189,6 +192,7 @@ const DEFAULT_MAPS: &[(&str, Action)] = &[
     ("ctrl+shift+down", Action::NextPrompt),
     ("ctrl+shift+g", Action::CopyLastCommandOutput),
     ("ctrl+tab", Action::Overview),
+    ("ctrl+shift+f", Action::Search),
 ];
 
 impl Default for Keymap {

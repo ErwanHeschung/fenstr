@@ -18,7 +18,7 @@ use alacritty_terminal::term::cell::Hyperlink;
 use crate::status::osc::ShellEvent;
 
 /// The hyperlink target that marks prompt cells (no real link uses this scheme).
-const PROMPT_URI: &str = "fenstr:prompt";
+pub(super) const PROMPT_URI: &str = "fenstr:prompt";
 
 /// Gives each prompt its own id, in the PTY reader.
 #[derive(Default)]

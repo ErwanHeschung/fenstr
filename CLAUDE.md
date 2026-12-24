@@ -83,6 +83,10 @@ src/
     view.rs            // full-size terminal rendering (grid -> GPUI elements)
     view/miniature.rs  // the same rendering scaled down, for thumbnails
     prompts.rs         // prompt marks in the cells: jump between commands, copy output
+    search.rs          // find text in the history: matches, current one, count
+    links.rs           // URLs, existing file paths (:line:col), OSC 8 links; how to open
+    view/link_hover.rs // hover underline + hint, ctrl+click opens
+    view/search_bar.rs // ctrl+shift+f bar at the card's top right
     cursor.rs          // cursor interpolation + trail
     glyphs.rs          // box-drawing / block / Powerline chars as vector shapes
   shell/
@@ -365,6 +369,33 @@ edits miss the tokens that buttons and dialogs read). Sidebar entries: thumbnail
 status pill (Lucide icon + word), title, and a second line with the running command;
 close button only on hover.
 
+### Search
+`ctrl+shift+f` (`search`) opens a field at the top right of the terminal. The query is
+plain text (punctuation is escaped for alacritty's regex search, except `<` `>` which
+are word boundaries there); the case is ignored unless it has a capital (alacritty's
+rule). The newest match is shown first; enter / up go to older ones, shift+enter /
+down to newer ones, wrapping; escape closes. Every match on screen gets a wash in
+palette color 3, the current one color 11 with an outline; the bar shows `3/17`
+(counted up to 1000). The search lives in the session (`RefCell`, UI thread) and
+highlights are computed into each snapshot, for the visible rows only. Keys typed in
+the field bubble up to the terminal element: it ignores them unless it has the focus.
+Copy/paste shortcuts act on the field while it has the focus.
+
+### Links
+Like VS Code: hovering a link underlines it softly with a "Ctrl+click to open" hint
+under it; with ctrl held the underline takes the accent color and the pointer becomes a
+hand; ctrl+click opens it, even in programs that take the mouse. (Ctrl-only hover was
+tried first: nothing showed on plain hover, so the feature looked broken.) Links are
+looked up only when the pointer enters another cell, or when output arrives. Links: OSC 8 hyperlinks (not Fenstr's
+own `fenstr:prompt` marks), URLs (http, https, file, ftp, mailto only: others could
+launch anything; trailing punctuation dropped, balanced `(...)` kept), and file paths
+that **exist** (relative to the shell's directory from `/proc`, `~/` expanded) with an
+optional `:line:col`. The word is taken from the logical (unwrapped) line, so a wrapped
+URL is one link. URLs go to `xdg-open`; files to the first installed of code, cursor,
+zed, subl at the line (`open_file_with auto`), else `xdg-open`; folders to the file
+manager. No shell is involved (arguments are passed as is). Output arriving while a
+link is underlined recomputes it.
+
 ### Overview
 `ctrl+tab` (`overview`) or the title bar button (shown with ≥ 2 terminals): every
 terminal as a large live thumbnail in a grid over the window, with its status, title,
@@ -437,6 +468,7 @@ starship_config           auto         # auto | builtin | user | /path/to/starsh
 sidebar_width             220
 thumbnail_fps             4
 notify_desktop            yes
+open_file_with            auto         # or a command with {file} {line} {col}
 audio_visualizer          no           # opt-in, also in the settings menu
 audio_visualizer_fps      30
 
@@ -454,6 +486,7 @@ map ctrl+shift+up         previous_prompt      # kitty: scroll_to_prompt -1
 map ctrl+shift+down       next_prompt
 map ctrl+shift+g          copy_last_command_output
 map ctrl+tab              overview
+map ctrl+shift+f          search
 ```
 
 - Lengths (padding, border): bare number or `Npx` = pixels, `Npt` = points (×4/3).

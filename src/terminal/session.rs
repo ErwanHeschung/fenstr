@@ -1,6 +1,7 @@
 //! A terminal session: PTY + alacritty `Term` + reader thread. No GPUI types, so it can
 //! be driven headless (see tests).
 
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -15,8 +16,10 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb};
 
+use super::links;
 use super::prompts::{self, PromptMarker};
 use super::pty::{ProcessInfo, Pty, PtyError, PtyOptions, ShellCommand, SpawnedPty};
+use super::search::{self, Highlight, Search};
 use crate::config::theme::{Palette, dim};
 use crate::status::osc::{OscScanner, ShellEvent};
 
@@ -173,6 +176,8 @@ pub struct TerminalSession {
     pty: Pty,
     events: async_channel::Receiver<SessionEvent>,
     dirty: Arc<AtomicBool>,
+    /// The search bar's query, while it is open (UI thread only).
+    search: RefCell<Option<Search>>,
 }
 
 impl TerminalSession {
@@ -215,6 +220,7 @@ impl TerminalSession {
             pty,
             events,
             dirty,
+            search: RefCell::new(None),
         })
     }
 
@@ -277,8 +283,34 @@ impl TerminalSession {
         prompts::select_output(&mut self.term.lock(), of)
     }
 
+    /// The link (URL, existing file, OSC 8 hyperlink) at a screen cell.
+    pub fn link_at(&self, at: ViewportPoint) -> Option<links::Link> {
+        let cwd = self.pty.process_info().cwd;
+        let term = self.term.lock();
+        let (point, _) = Self::grid_point(&term, at);
+        links::link_at(&term, point, cwd.as_deref())
+    }
+
     pub fn prompt_rows(&self, id: &str) -> Option<(usize, usize)> {
         prompts::rows_on_screen(&self.term.lock(), id)
+    }
+
+    /// Searches for `query` (plain text), from the newest output. `None`: empty query.
+    pub fn set_search(&self, query: &str) -> Option<search::Status> {
+        let mut search = Search::new(query);
+        let status = search.as_mut().map(|s| s.first(&mut self.term.lock()));
+        *self.search.borrow_mut() = search;
+        status
+    }
+
+    /// The next older (`back`) or newer match.
+    pub fn search_step(&self, back: bool) -> Option<search::Status> {
+        let mut search = self.search.borrow_mut();
+        Some(search.as_mut()?.step(&mut self.term.lock(), back))
+    }
+
+    pub fn clear_search(&self) {
+        *self.search.borrow_mut() = None;
     }
 
     pub fn scroll_to_bottom(&self) {
@@ -301,7 +333,12 @@ impl TerminalSession {
         let mut term = self.term.lock();
         term.is_focused = focused;
         let palette = read(&self.proxy.palette);
-        GridSnapshot::from_term(&term, &palette, margin, false)
+        let mut snapshot = GridSnapshot::from_term(&term, &palette, margin, false);
+        if let Some(search) = self.search.borrow_mut().as_mut() {
+            let (first, last) = (-(margin as i32), (snapshot.rows + margin) as i32 - 1);
+            snapshot.highlights = search.highlights(&term, first, last);
+        }
+        snapshot
     }
 
     /// The live screen, wherever the view is scrolled to (for thumbnails). Leaves the
@@ -482,6 +519,8 @@ pub struct GridSnapshot {
     pub cursor: Option<CursorSnap>,
     /// Default background color.
     pub background: Rgb,
+    /// Search matches to highlight (screen rows, like `cursor`).
+    pub highlights: Vec<Highlight>,
 }
 
 fn resolve(color: Color, colors: &Colors, palette: &Palette) -> Rgb {
@@ -587,6 +626,7 @@ impl GridSnapshot {
             cells,
             cursor,
             background,
+            highlights: Vec::new(),
         }
     }
 

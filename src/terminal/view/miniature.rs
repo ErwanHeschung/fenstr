@@ -125,6 +125,9 @@ impl Miniature {
                     trail: None,
                     prompt_mark: None,
                     prompt_mark_color: gpui::transparent_black(),
+                    search_colors: (gpui::transparent_black(), gpui::transparent_black()),
+                    link_underline: Vec::new(),
+                    link_color: gpui::transparent_black(),
                     clip: None,
                 }
             },
