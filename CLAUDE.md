@@ -130,8 +130,32 @@ assets/
   logo/                // fenstr.svg (app icon), fenstr-small.svg (solid, <= 32 px),
                        // fenstr-symbol.svg (no background), png/fenstr-<size>.png
 scripts/
-  install.sh           // per-user install (~/.local/bin + desktop entry + icons), --uninstall
+  install.sh           // per-user install (~/.local/bin + desktop entry + icons), --uninstall;
+                       // builds from a checkout, uses the binary next to it in a release tarball
+.github/workflows/
+  ci.yml               // push/PR: fmt, clippy -D warnings, tests (--locked), shellcheck
+  release.yml          // tag vX.Y.Z (= Cargo.toml version): tests, tarball, .deb, SHA256SUMS,
+                       // GitHub release. Built on ubuntu-22.04 (glibc 2.35) for older distros
+docs/images/           // README visuals (real captures, see "README visuals" below)
 ```
+
+**Release:** bump `version` in `Cargo.toml`, commit, push a tag `v<version>`. The `.deb`
+comes from `[package.metadata.deb]` (cargo-deb): `$auto` misses what is dlopened at
+runtime, so `libvulkan1` and `libwayland-client0` are listed by hand (fonts need no
+system library: cosmic-text parses them itself).
+
+**README visuals** are real windows, never mockups: a scratch `HOME` (neutral user,
+projects, `.bashrc`), scratch XDG dirs, a session file whose commands are in
+`restore_auto` so each terminal runs a real command, `notify_desktop no`. X11 at
+`GPUI_X11_SCALE_FACTOR=1.5` (2× makes the window too small in logical pixels), unmaximized
+through `_NET_WM_STATE` and resized with `XMoveResizeWindow` (no input injection), then
+`xwd -id`: the window is 32-bit with **premultiplied** alpha, so it is laid on a backdrop
+with `out = P + B·(1−A)` (glass, rounded corners and gpui's shadow come out right). An
+occluded window presents late: wait several seconds before a capture. States that need
+keys (search, hover, overview) were driven by temporary env-var hooks, removed after.
+The visualizer animation is `ffmpeg -f x11grab -window_id … -draw_mouse 0` saved as raw
+(the alpha byte survives), composed per frame, encoded with `libwebp_anim`; the sound is
+a synthesized song piped in place of `pw-record`, nothing is played.
 
 **Logo:** two glassy terminal cards, the front one with `>_` (Catppuccin blue → mauve →
 pink), on a dark rounded square like GNOME icons; the front card is opaque so depth reads
