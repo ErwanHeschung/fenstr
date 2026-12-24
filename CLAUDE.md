@@ -99,6 +99,7 @@ src/
     persist.rs         // save loop, restore (+ "ask" dialog), close confirmation
     settings.rs        // title bar settings menu, kitty import question
     attention.rs       // title bar pill + shortcut to the terminal that needs you
+    overview.rs        // ctrl+tab: every terminal as a large live preview in a grid
     shutdown.rs        // SIGTERM/SIGHUP/SIGINT: quit without saving again
   config/
     kitty_conf.rs      // parser for `key value` lines + `include`
@@ -364,6 +365,20 @@ edits miss the tokens that buttons and dialogs read). Sidebar entries: thumbnail
 status pill (Lucide icon + word), title, and a second line with the running command;
 close button only on hover.
 
+### Overview
+`ctrl+tab` (`overview`) or the title bar button (shown with ≥ 2 terminals): every
+terminal as a large live thumbnail in a grid over the window, with its status, title,
+number and a close button on hover. Arrows / tab choose, enter or a click opens, 1–9
+open directly (read from the typed character: layouts differ), escape closes;
+`ctrl+tab` again selects the next one. The grid picks the column count that makes
+previews largest, preferring a full grid (4 → 2×2), and its width is fixed to that
+count (wrapping alone would pack 3 + 1). The window's shadow inset is inside
+`viewport_size` (client-side decorations): subtract it.
+The terminal stays laid out underneath at opacity 0, so the shells are never resized.
+**Not `invisible()`**: a cached view that is laid out but not painted makes GPUI replay
+a stale paint range later (it panicked in `reuse_paint` on closing). The sidebar is not
+drawn meanwhile (its room is kept): the same thumbnail views are drawn in the grid.
+
 ### Thumbnails
 The real rendering, scaled down: the live screen goes through the view's own shaping and
 paint code (text, styles, custom glyphs, cursor, background image + tint), with cell size,
@@ -438,6 +453,7 @@ map ctrl+shift+a          next_needing_you
 map ctrl+shift+up         previous_prompt      # kitty: scroll_to_prompt -1
 map ctrl+shift+down       next_prompt
 map ctrl+shift+g          copy_last_command_output
+map ctrl+tab              overview
 ```
 
 - Lengths (padding, border): bare number or `Npx` = pixels, `Npt` = points (×4/3).

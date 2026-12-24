@@ -29,7 +29,7 @@ pub struct SidebarEntry {
 }
 
 /// The status as a small pill: icon (or spinner) and a word.
-fn badge(status: Status, color: Hsla, chrome: &Chrome) -> Option<AnyElement> {
+pub fn badge(status: Status, color: Hsla, chrome: &Chrome) -> Option<AnyElement> {
     let (icon, label): (Option<IconName>, SharedString) = match status {
         Status::Idle => return None,
         // No spinner: an animation redraws the whole window every frame, for as long

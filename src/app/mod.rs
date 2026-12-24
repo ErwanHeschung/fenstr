@@ -4,6 +4,7 @@ mod attention;
 mod audio;
 mod background;
 mod notify;
+mod overview;
 mod persist;
 mod settings;
 pub mod shutdown;
@@ -234,6 +235,10 @@ pub struct FenstrApp {
     visualizer: Option<Entity<crate::audio::visualizer::Visualizer>>,
     /// Starting it failed (reported once).
     visualizer_failed: bool,
+    /// The overview is open, with this terminal selected.
+    overview: Option<usize>,
+    /// Columns of the overview grid as last drawn (for the arrow keys).
+    overview_cols: usize,
 }
 
 /// Everything prepared before the window opens.
@@ -338,6 +343,8 @@ impl FenstrApp {
             closing: false,
             visualizer: None,
             visualizer_failed: false,
+            overview: None,
+            overview_cols: 1,
         };
         chrome::apply_theme(&this.config, &this.chrome, cx);
         this.watch(&files);
@@ -433,7 +440,7 @@ impl FenstrApp {
 
     /// Thumbnails only refresh while the sidebar shows them.
     fn sync_thumbnails(&self, cx: &mut Context<Self>) {
-        let visible = self.terminals.sidebar_visible();
+        let visible = self.terminals.sidebar_visible() || self.overview_open();
         for entry in self.terminals.iter() {
             entry
                 .thumbnail
@@ -467,7 +474,11 @@ impl FenstrApp {
 
     fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
-            Action::NewTerminal => self.new_terminal(window, cx),
+            Action::NewTerminal => {
+                self.set_overview(false, cx);
+                self.new_terminal(window, cx);
+            }
+            Action::Overview => self.overview_shortcut(cx),
             Action::CloseTerminal => {
                 let index = self.terminals.active_index();
                 self.close_terminal(index, window, cx);
@@ -512,6 +523,10 @@ impl FenstrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overview_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let ks = &event.keystroke;
         let mods = Mods {
             ctrl: ks.modifiers.control,
@@ -522,6 +537,9 @@ impl FenstrApp {
         if let Some(action) = self.config.keymap.lookup(mods, &ks.key) {
             cx.stop_propagation();
             self.run_action(action, window, cx);
+        } else if self.overview_open() {
+            // The terminal is hidden: typing must not reach it.
+            cx.stop_propagation();
         }
     }
 
@@ -782,6 +800,7 @@ impl FenstrApp {
     }
 
     fn after_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fix_overview(cx);
         self.focus_active(window, cx);
         self.sync_window_title(window);
         let index = self.terminals.active_index();
@@ -902,7 +921,8 @@ impl Render for FenstrApp {
             .active()
             .map_or_else(|| APP_NAME.into(), |e| e.title.clone());
         let active_view = self.terminals.active().map(|e| e.view.clone());
-        let sidebar = self.terminals.sidebar_visible().then(|| {
+        let overview_open = self.overview_open();
+        let sidebar = (self.terminals.sidebar_visible() && !overview_open).then(|| {
             let active = self.terminals.active_index();
             let entries = self
                 .terminals
@@ -919,14 +939,15 @@ impl Render for FenstrApp {
                 .collect();
             sidebar::render(entries, &chrome, px(self.config.sidebar_width), cx)
         });
+        let overview = self.render_overview(&chrome, window, cx);
         let radii = gpui_component::window_corner_radii(window, cx);
         let gutter = px(chrome::GUTTER);
-        let sidebar_space = if sidebar.is_some() {
+        let sidebar_space = if self.terminals.sidebar_visible() {
             px(self.config.sidebar_width) + gutter
         } else {
             px(0.0)
         };
-        let hole = active_view.is_some().then(|| {
+        let hole = (active_view.is_some() && !overview_open).then(|| {
             let inset = gpui::Edges {
                 top: gpui_component::TITLE_BAR_HEIGHT,
                 right: gutter,
@@ -985,6 +1006,7 @@ impl Render for FenstrApp {
                                     ),
                             )
                             .children(self.attention_pill(cx))
+                            .children(self.overview_button(cx))
                             .child(self.settings_button(cx))
                             .child(
                                 Button::new("new-terminal")
@@ -1007,6 +1029,11 @@ impl Render for FenstrApp {
                     .px(gutter)
                     .pb(gutter)
                     .children(sidebar)
+                    // The overview hides the sidebar but keeps its room: the terminal
+                    // keeps its size underneath.
+                    .when(overview_open && self.terminals.sidebar_visible(), |d| {
+                        d.child(div().flex_shrink_0().w(px(self.config.sidebar_width)))
+                    })
                     // Cached: a frame drawn for something else (a thumbnail, the title
                     // bar) reuses the terminal's last paint instead of re-shaping it.
                     // It still redraws when notified (output, cursor, attention) and on
@@ -1017,7 +1044,13 @@ impl Render for FenstrApp {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .children(self.audio_layers(active_view.as_ref(), cx))
+                            // Transparent, not `invisible()`: a cached view that is laid
+                            // out but not painted makes GPUI replay a stale paint later
+                            // (it panicked on closing the overview).
+                            .when(overview_open, |d| d.opacity(0.0))
+                            .when(!overview_open, |d| {
+                                d.children(self.audio_layers(active_view.as_ref(), cx))
+                            })
                             .children(
                                 active_view.map(|v| {
                                     v.cached(gpui::StyleRefinement::default().size_full())
@@ -1025,5 +1058,6 @@ impl Render for FenstrApp {
                             ),
                     ),
             )
+            .children(overview)
     }
 }

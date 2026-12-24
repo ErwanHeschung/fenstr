@@ -23,6 +23,8 @@ pub enum Action {
     NextPrompt,
     /// Copy what the last command (or the one jumped to) printed.
     CopyLastCommandOutput,
+    /// Every terminal as a large live preview, to pick one.
+    Overview,
 }
 
 impl Action {
@@ -42,6 +44,7 @@ impl Action {
             "previous_prompt" => Self::PreviousPrompt,
             "next_prompt" => Self::NextPrompt,
             "copy_last_command_output" => Self::CopyLastCommandOutput,
+            "overview" => Self::Overview,
             _ => return None,
         })
     }
@@ -185,6 +188,7 @@ const DEFAULT_MAPS: &[(&str, Action)] = &[
     ("ctrl+shift+up", Action::PreviousPrompt),
     ("ctrl+shift+down", Action::NextPrompt),
     ("ctrl+shift+g", Action::CopyLastCommandOutput),
+    ("ctrl+tab", Action::Overview),
 ];
 
 impl Default for Keymap {
