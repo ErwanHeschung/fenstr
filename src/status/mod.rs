@@ -28,6 +28,25 @@ impl Status {
     }
 }
 
+/// Which terminal to look at next, after `from` (wrapping around): the first that
+/// waits for an answer, else the first in error, else the first that finished unseen.
+/// `None` when no other terminal needs you.
+pub fn next_needing_you(statuses: &[Status], from: usize) -> Option<usize> {
+    let urgency = |s: Status| match s {
+        Status::Awaiting => Some(0),
+        Status::Error(_) => Some(1),
+        Status::Done => Some(2),
+        Status::Idle | Status::Processing => None,
+    };
+    let n = statuses.len();
+    (1..n)
+        .map(|step| (from + step) % n)
+        .filter_map(|i| urgency(statuses[i]).map(|u| (u, i)))
+        // First by urgency; among equals the nearest after `from` (iteration order).
+        .min_by_key(|&(u, _)| u)
+        .map(|(_, i)| i)
+}
+
 /// Everything that can change a status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
@@ -84,6 +103,25 @@ pub fn shell_signal(event: &ShellEvent) -> Option<Signal> {
 
 #[cfg(test)]
 mod tests {
+    use super::Status::{Awaiting, Done, Error, Idle, Processing};
+
+    #[test]
+    fn next_needing_you_prefers_questions_then_errors_then_done() {
+        let all = [Idle, Done, Error(1), Processing, Awaiting, Awaiting];
+        assert_eq!(next_needing_you(&all, 0), Some(4));
+        assert_eq!(
+            next_needing_you(&all, 4),
+            Some(5),
+            "the next one waiting, not itself"
+        );
+        assert_eq!(next_needing_you(&all, 5), Some(4), "wraps around");
+        assert_eq!(next_needing_you(&[Idle, Done, Error(2)], 0), Some(2));
+        assert_eq!(next_needing_you(&[Done, Idle, Done], 0), Some(2));
+        assert_eq!(next_needing_you(&[Awaiting, Idle, Processing], 0), None);
+        assert_eq!(next_needing_you(&[Idle], 0), None);
+        assert_eq!(next_needing_you(&[], 0), None);
+    }
+
     use super::*;
 
     const OK: Signal = Signal::Finished { exit_code: Some(0) };

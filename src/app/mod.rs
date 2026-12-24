@@ -1,5 +1,6 @@
 //! Root view: client-side title bar, sidebar (≥ 2 terminals) and the active terminal.
 
+mod attention;
 mod audio;
 mod background;
 mod notify;
@@ -475,6 +476,7 @@ impl FenstrApp {
             }
             Action::FontIncrease => self.change_font_size(1.0, cx),
             Action::FontDecrease => self.change_font_size(-1.0, cx),
+            Action::NextNeedingYou => self.show_next_needing_you(window, cx),
         }
     }
 
@@ -957,6 +959,7 @@ impl Render for FenstrApp {
                                             .child(title),
                                     ),
                             )
+                            .children(self.attention_pill(cx))
                             .child(self.settings_button(cx))
                             .child(
                                 Button::new("new-terminal")

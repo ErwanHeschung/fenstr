@@ -88,7 +88,7 @@ src/
     integration.rs     // build env + injected rc files per shell (zsh/bash/fish)
     rc/                // embedded rc templates (include_str!)
   status/
-    mod.rs             // Status enum + reducer
+    mod.rs             // Status enum + reducer, next terminal needing you
     socket.rs          // Unix socket server receiving hook events
     osc.rs             // OSC 133 / OSC 7 / OSC 9 / OSC 99 parsing
   persist/
@@ -97,6 +97,7 @@ src/
   app/
     persist.rs         // save loop, restore (+ "ask" dialog), close confirmation
     settings.rs        // title bar settings menu, kitty import question
+    attention.rs       // title bar pill + shortcut to the terminal that needs you
     shutdown.rs        // SIGTERM/SIGHUP/SIGINT: quit without saving again
   config/
     kitty_conf.rs      // parser for `key value` lines + `include`
@@ -194,6 +195,11 @@ the next command starts (OSC 133;C or `UserPromptSubmit`).
 (dot / bell / exit code / check; no animated spinner, see Performance). Awaiting/Error tint the entry's border (and the terminal's
 own border when it is the visible one). When it happens off screen, a desktop notification
 is sent via `notify-send` (`notify_desktop`, default yes).
+
+**Needing you** (added after M8): while another terminal waits for an answer or failed, a
+pill in the title bar counts them (`1 waiting`, `2 failed`, `3 need you`), colored like
+the most urgent. Clicking it or `ctrl+shift+a` (`next_needing_you`) shows the next one:
+Awaiting first, then Error, then Done, nearest after the current one, wrapping around.
 
 Ship the hook script + a `fenstr hooks install` subcommand that merges the hook entries
 into `~/.claude/settings.json` (merge, never overwrite existing hooks; back up first).
@@ -417,6 +423,7 @@ map ctrl+shift+c          copy
 map ctrl+shift+v          paste
 map ctrl+equal            font_increase
 map ctrl+minus            font_decrease
+map ctrl+shift+a          next_needing_you
 ```
 
 - Lengths (padding, border): bare number or `Npx` = pixels, `Npt` = points (×4/3).

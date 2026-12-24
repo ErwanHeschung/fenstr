@@ -16,6 +16,8 @@ pub enum Action {
     Paste,
     FontIncrease,
     FontDecrease,
+    /// Show the terminal that needs you: waiting for an answer, failed, or done.
+    NextNeedingYou,
 }
 
 impl Action {
@@ -31,6 +33,7 @@ impl Action {
             "paste" | "paste_from_clipboard" => Self::Paste,
             "font_increase" | "increase_font_size" => Self::FontIncrease,
             "font_decrease" | "decrease_font_size" => Self::FontDecrease,
+            "next_needing_you" => Self::NextNeedingYou,
             _ => return None,
         })
     }
@@ -170,6 +173,7 @@ const DEFAULT_MAPS: &[(&str, Action)] = &[
     ("ctrl+shift+v", Action::Paste),
     ("ctrl+equal", Action::FontIncrease),
     ("ctrl+minus", Action::FontDecrease),
+    ("ctrl+shift+a", Action::NextNeedingYou),
 ];
 
 impl Default for Keymap {
