@@ -10,10 +10,10 @@ use alacritty_terminal::vte::ansi::Rgb;
 use gpui::prelude::*;
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, EventEmitter,
-    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, KeyBinding, KeyDownEvent, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, PathBuilder, Pixels,
-    Point, RenderImage, Rgba, ScrollEvent, Size, Subscription, Task, Window, canvas, div, fill,
-    font, point, px, quad, size, transparent_black,
+    ExternalPaths, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, KeyBinding,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction,
+    PathBuilder, Pixels, Point, RenderImage, Rgba, ScrollEvent, Size, Subscription, Task, Window,
+    canvas, div, fill, font, point, px, quad, size, transparent_black,
 };
 
 use self::cell_text::GlyphCache;
@@ -924,6 +924,11 @@ impl Render for TerminalView {
                 }
             }))
             .on_scroll(cx.listener(Self::on_scroll))
+            // Files dropped from the file manager: their paths are pasted.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.paste_text(&keys::dropped_paths(paths.paths()), cx);
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))

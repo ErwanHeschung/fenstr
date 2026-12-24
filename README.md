@@ -64,6 +64,8 @@ where they were.
 - **Search** the history (`ctrl+shift+f`), with every match highlighted and a `3/17` counter.
 - **Links.** URLs, OSC 8 hyperlinks and file paths that exist (with `:line:col`). Hover to see them,
   ctrl+click to open: files open in your editor at the line.
+- **Drag and drop.** Drop files from the file manager onto the terminal to paste their paths
+  (quoted when needed). In Claude Code, a dropped image becomes an attachment.
 - **Prompt navigation.** Jump between commands (`ctrl+shift+up/down`) and copy what the last one printed
   (`ctrl+shift+g`).
 - **kitty-style configuration.** The same `key value` syntax, and kitty themes load unchanged. On first

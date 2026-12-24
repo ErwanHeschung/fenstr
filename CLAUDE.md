@@ -460,6 +460,13 @@ zed, subl at the line (`open_file_with auto`), else `xdg-open`; folders to the f
 manager. No shell is involved (arguments are passed as is). Output arriving while a
 link is underlined recomputes it.
 
+### Dropped files
+Files dropped on the terminal (gpui `ExternalPaths`) are pasted as their paths, like
+GNOME Terminal and kitty: shell-quoted only when needed, separated and followed by a
+space, through the normal paste (bracketed: never run). Claude Code turns a pasted image
+path into an attached image. gpui's X11 backend takes the drop position from the real
+pointer, not from the XDND message: a scripted drop must put the window under it.
+
 ### Overview
 `ctrl+tab` (`overview`) or the title bar button (shown with ≥ 2 terminals): every
 terminal as a large live thumbnail in a grid over the window, with its status, title,

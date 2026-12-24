@@ -133,6 +133,28 @@ pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// Text to paste for files dropped on the terminal, like other terminals do: each
+/// path shell-quoted when it needs it, separated and followed by a space. Claude Code
+/// turns a pasted image path into an attached image.
+pub fn dropped_paths(paths: &[std::path::PathBuf]) -> String {
+    let mut out = String::new();
+    for path in paths {
+        out.push_str(&shell_quote(&path.to_string_lossy()));
+        out.push(' ');
+    }
+    out
+}
+
+/// `word` as one shell word: as is when every character is safe, else in single quotes.
+fn shell_quote(word: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
+    if !word.is_empty() && word.chars().all(safe) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 /// C0 control code for ctrl+key.
 fn ctrl_byte(key: &str) -> Option<u8> {
     let mut chars = key.chars();
@@ -155,6 +177,20 @@ fn ctrl_byte(key: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn dropped_paths_are_quoted_only_when_needed() {
+        use std::path::PathBuf;
+        let paths = [
+            PathBuf::from("/home/me/shot.png"),
+            PathBuf::from("/home/me/My Pictures/l'été.jpg"),
+        ];
+        assert_eq!(
+            dropped_paths(&paths),
+            "/home/me/shot.png '/home/me/My Pictures/l'\\''été.jpg' "
+        );
+        assert_eq!(dropped_paths(&[]), "");
+    }
     use super::*;
 
     fn key(key: &str) -> KeyInput<'_> {
