@@ -15,6 +15,7 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb};
 
+use super::prompts::{self, PromptMarker};
 use super::pty::{ProcessInfo, Pty, PtyError, PtyOptions, ShellCommand, SpawnedPty};
 use crate::config::theme::{Palette, dim};
 use crate::status::osc::{OscScanner, ShellEvent};
@@ -262,6 +263,24 @@ impl TerminalSession {
         term.grid().display_offset() as i32 - before
     }
 
+    pub fn display_offset(&self) -> usize {
+        self.term.lock().grid().display_offset()
+    }
+
+    /// Scrolls to the previous (`back`) or next prompt; see [`prompts::jump`].
+    pub fn jump_to_prompt(&self, from: Option<&str>, back: bool) -> Option<String> {
+        prompts::jump(&mut self.term.lock(), from, back)
+    }
+
+    /// Selects a command's output; see [`prompts::select_output`].
+    pub fn select_output(&self, of: Option<&str>) -> Option<String> {
+        prompts::select_output(&mut self.term.lock(), of)
+    }
+
+    pub fn prompt_rows(&self, id: &str) -> Option<(usize, usize)> {
+        prompts::rows_on_screen(&self.term.lock(), id)
+    }
+
     pub fn scroll_to_bottom(&self) {
         let mut term = self.term.lock();
         if term.grid().display_offset() != 0 {
@@ -369,16 +388,29 @@ fn read_loop(
 ) {
     let mut parser: Processor = Processor::new();
     let mut osc = OscScanner::default();
+    let mut marker = PromptMarker::default();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                let bytes = &buf[..n];
+                let events = osc.advance_at(bytes);
                 {
                     let mut term = term.lock();
-                    parser.advance(&mut *term, &buf[..n]);
+                    // Prompt marks go on the cells written after the event, so the
+                    // parser stops there first.
+                    let mut done = 0;
+                    for (end, event) in &events {
+                        if PromptMarker::cares_about(event) {
+                            parser.advance(&mut *term, &bytes[done..*end]);
+                            done = *end;
+                            marker.apply(&mut term, event);
+                        }
+                    }
+                    parser.advance(&mut *term, &bytes[done..]);
                 }
-                for event in osc.advance(&buf[..n]) {
+                for (_, event) in events {
                     proxy.send(SessionEvent::Shell(event));
                 }
                 if !dirty.swap(true, Ordering::AcqRel) {
@@ -655,7 +687,7 @@ mod tests {
         let mut osc = OscScanner::default();
         let t = Instant::now();
         for chunk in data.chunks(64 * 1024) {
-            std::hint::black_box(osc.advance(chunk));
+            std::hint::black_box(osc.advance_at(chunk));
         }
         let scan = t.elapsed();
         let palette = Palette::default();

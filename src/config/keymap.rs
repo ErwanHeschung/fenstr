@@ -18,6 +18,11 @@ pub enum Action {
     FontDecrease,
     /// Show the terminal that needs you: waiting for an answer, failed, or done.
     NextNeedingYou,
+    /// Scroll to the previous / next command's prompt (shell integration marks them).
+    PreviousPrompt,
+    NextPrompt,
+    /// Copy what the last command (or the one jumped to) printed.
+    CopyLastCommandOutput,
 }
 
 impl Action {
@@ -34,6 +39,9 @@ impl Action {
             "font_increase" | "increase_font_size" => Self::FontIncrease,
             "font_decrease" | "decrease_font_size" => Self::FontDecrease,
             "next_needing_you" => Self::NextNeedingYou,
+            "previous_prompt" => Self::PreviousPrompt,
+            "next_prompt" => Self::NextPrompt,
+            "copy_last_command_output" => Self::CopyLastCommandOutput,
             _ => return None,
         })
     }
@@ -174,6 +182,9 @@ const DEFAULT_MAPS: &[(&str, Action)] = &[
     ("ctrl+equal", Action::FontIncrease),
     ("ctrl+minus", Action::FontDecrease),
     ("ctrl+shift+a", Action::NextNeedingYou),
+    ("ctrl+shift+up", Action::PreviousPrompt),
+    ("ctrl+shift+down", Action::NextPrompt),
+    ("ctrl+shift+g", Action::CopyLastCommandOutput),
 ];
 
 impl Default for Keymap {
@@ -205,6 +216,16 @@ impl Keymap {
         let combo = KeyCombo::parse(keys, kitty_mod)?;
         if matches!(action, "no_op" | "discard_event") {
             self.bindings.push(Binding::Unbind(combo));
+            return Ok(());
+        }
+        // kitty's `scroll_to_prompt -1` / `1`.
+        if action == "scroll_to_prompt" {
+            let parsed = match parts.next().map(str::parse::<i32>) {
+                Some(Ok(n)) if n < 0 => Action::PreviousPrompt,
+                Some(Ok(n)) if n > 0 => Action::NextPrompt,
+                _ => return Err("scroll_to_prompt takes -1 or 1".into()),
+            };
+            self.bindings.push(Binding::Bind(combo, parsed));
             return Ok(());
         }
         let parsed = Action::parse(action)
@@ -272,6 +293,28 @@ mod tests {
         assert_eq!(k.lookup(mods(true, false), "-"), Some(Action::FontDecrease));
         assert_eq!(k.lookup(mods(true, false), "t"), None);
         assert_eq!(k.effective().len(), DEFAULT_MAPS.len());
+    }
+
+    #[test]
+    fn kittys_scroll_to_prompt_takes_a_direction() {
+        let mut k = Keymap::empty();
+        k.add_map("ctrl+shift+z scroll_to_prompt -1", DEFAULT_KITTY_MOD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        k.add_map("ctrl+shift+x scroll_to_prompt 1", DEFAULT_KITTY_MOD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            k.lookup(mods(true, true), "z"),
+            Some(Action::PreviousPrompt)
+        );
+        assert_eq!(k.lookup(mods(true, true), "x"), Some(Action::NextPrompt));
+        assert!(
+            k.add_map("ctrl+y scroll_to_prompt", DEFAULT_KITTY_MOD)
+                .is_err()
+        );
+        assert!(
+            k.add_map("ctrl+y scroll_to_prompt 0", DEFAULT_KITTY_MOD)
+                .is_err()
+        );
     }
 
     #[test]

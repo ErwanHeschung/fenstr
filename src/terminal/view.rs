@@ -174,6 +174,9 @@ pub struct TerminalView {
     last_mouse_cell: Option<(usize, usize)>,
     /// Fractional wheel lines not yet applied.
     scroll_remainder: f32,
+    /// The prompt the last jump showed (an id from [`prompts`]), until you type or
+    /// scroll: the next jump goes on from it, copying takes its command's output.
+    shown_prompt: Option<String>,
     /// What to type once the shell is ready (restored session).
     pending: Option<Action>,
     prompt_seen: bool,
@@ -240,6 +243,7 @@ impl TerminalView {
             mouse_held: None,
             last_mouse_cell: None,
             scroll_remainder: 0.0,
+            shown_prompt: None,
             pending: None,
             prompt_seen: false,
             _pending_timer: None,
@@ -351,6 +355,33 @@ impl TerminalView {
             .get_or_insert_with(|| cell_metrics(&self.look, cx))
     }
 
+    /// Shows the previous (`back`) or next command's prompt at the top of the screen.
+    pub fn jump_to_prompt(&mut self, back: bool, cx: &mut Context<Self>) {
+        let before = self.session.display_offset() as i32;
+        self.shown_prompt = self
+            .session
+            .jump_to_prompt(self.shown_prompt.as_deref(), back);
+        let moved = self.session.display_offset() as i32 - before;
+        let mut anim = self.scroll_anim.get();
+        anim.offset -= moved as f32;
+        if !self.look.smooth_scroll || anim.offset.abs() > MAX_SMOOTH_LINES {
+            anim = ScrollAnim::default();
+        }
+        self.scroll_anim.set(anim);
+        cx.notify();
+    }
+
+    /// Selects and copies what the shown command printed (or the last one). Returns
+    /// how many lines, `None` when it printed nothing.
+    pub fn copy_output(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        let text = self.session.select_output(self.shown_prompt.as_deref());
+        cx.notify();
+        let text = text?;
+        let lines = text.lines().count();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        Some(lines)
+    }
+
     /// Copies the selection to the clipboard. Returns whether there was one.
     pub fn copy(&mut self, cx: &mut Context<Self>) -> bool {
         match self.session.selection_text() {
@@ -373,6 +404,7 @@ impl TerminalView {
             return;
         }
         let bracketed = self.session.mode().contains(TermMode::BRACKETED_PASTE);
+        self.shown_prompt = None;
         self.stop_scroll_animation();
         self.session.scroll_to_bottom();
         self.session.write(&keys::paste(text, bracketed));
@@ -399,6 +431,7 @@ impl TerminalView {
         };
         if let Some(bytes) = keys::encode(&input, modes) {
             self.session.clear_selection();
+            self.shown_prompt = None;
             self.stop_scroll_animation();
             self.session.scroll_to_bottom();
             self.session.write(&bytes);
@@ -443,6 +476,7 @@ impl TerminalView {
         } else {
             let moved = self.session.scroll(lines);
             if moved != 0 {
+                self.shown_prompt = None;
                 let mut anim = self.scroll_anim.get();
                 // Drawn where the old content was, then eased into place.
                 anim.offset -= moved as f32;
@@ -668,6 +702,9 @@ struct Prepared {
     shift: f32,
     cursor_pos: CellPos,
     trail: Option<CellPos>,
+    /// Screen rows of the prompt a jump showed (first, count), marked in the margin.
+    prompt_mark: Option<(usize, usize)>,
+    prompt_mark_color: Hsla,
     /// While scrolling, rows are clipped so they don't slide over the padding.
     clip: Option<Bounds<Pixels>>,
 }
@@ -706,6 +743,8 @@ impl Render for TerminalView {
             self.image_layers()
         };
 
+        let shown_prompt = self.shown_prompt.clone();
+        let prompt_mark_color = hsla(look.border.active);
         let grid = canvas(
             move |bounds, window, _| {
                 let grid = grid_size(bounds, padding, metrics);
@@ -759,6 +798,10 @@ impl Render for TerminalView {
                     shift,
                     cursor_pos: cursor.pos(),
                     trail: cursor.trail(),
+                    prompt_mark: shown_prompt
+                        .as_deref()
+                        .and_then(|id| session.prompt_rows(id)),
+                    prompt_mark_color,
                     clip,
                 }
             },
@@ -1079,6 +1122,8 @@ fn paint_layers(prepared: Prepared, window: &mut Window, cx: &mut App) {
         shift,
         cursor_pos,
         trail,
+        prompt_mark,
+        prompt_mark_color,
         clip: _,
     } = prepared;
     let (w, h) = (metrics.width, metrics.height);
@@ -1106,6 +1151,16 @@ fn paint_layers(prepared: Prepared, window: &mut Window, cx: &mut App) {
             let bounds = Bounds::new(cell_origin(row, start), size(w * (col - start) as f32, h));
             window.paint_quad(fill(bounds, hsla(bg)));
         }
+    }
+
+    // The prompt a jump showed: a short bar in the left padding, beside its lines.
+    if let Some((row, count)) = prompt_mark {
+        let bar = px(3.0);
+        let bounds = Bounds::new(
+            point(origin.x - bar - px(3.0), y_of(row as f32) + px(2.0)),
+            size(bar, h * count as f32 - px(4.0)),
+        );
+        window.paint_quad(fill(bounds, prompt_mark_color).corner_radii(bar / 2.0));
     }
 
     if let Some(cursor) = snapshot.cursor {

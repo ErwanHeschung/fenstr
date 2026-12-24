@@ -82,6 +82,7 @@ src/
     pty.rs             // spawn shell, reader/writer threads, resize, /proc process info
     view.rs            // full-size terminal rendering (grid -> GPUI elements)
     view/miniature.rs  // the same rendering scaled down, for thumbnails
+    prompts.rs         // prompt marks in the cells: jump between commands, copy output
     cursor.rs          // cursor interpolation + trail
     glyphs.rs          // box-drawing / block / Powerline chars as vector shapes
   shell/
@@ -244,6 +245,16 @@ Injected rc files do, in order:
 a file, or `~/.config/starship.toml` exists), so the prompt matches their other
 terminals; the embedded one otherwise. `builtin` / `user` force one or the other; a path
 uses that file.
+
+**Prompt navigation** (added after M8): `ctrl+shift+up/down` scroll to the previous/next
+command's prompt, `ctrl+shift+g` copies what the last command (or the one jumped to)
+printed. alacritty has no stable line numbers (a full scrollback drops lines silently),
+so the cells carry the mark: between OSC 133;A and 133;C the cursor template holds an
+invisible hyperlink (`fenstr:prompt`, one id per prompt), so the prompt and the typed
+command are marked and move with the text (scroll, reflow); erased text loses it. The
+reader stops the parser right after each A/C (`OscScanner::advance_at` gives where
+events end). A bar in the left padding shows the prompt jumped to (it may not scroll
+when it is already on screen); typing or scrolling ends the navigation.
 
 PTY env always includes: `TERM=xterm-256color`, `COLORTERM=truecolor`,
 `STARSHIP_CONFIG` (per above), `FENSTR_SESSION_ID`, `FENSTR_SOCKET`.
@@ -424,6 +435,9 @@ map ctrl+shift+v          paste
 map ctrl+equal            font_increase
 map ctrl+minus            font_decrease
 map ctrl+shift+a          next_needing_you
+map ctrl+shift+up         previous_prompt      # kitty: scroll_to_prompt -1
+map ctrl+shift+down       next_prompt
+map ctrl+shift+g          copy_last_command_output
 ```
 
 - Lengths (padding, border): bare number or `Npx` = pixels, `Npt` = points (×4/3).

@@ -123,6 +123,8 @@ impl Miniature {
                     shift: 0.0,
                     cursor_pos,
                     trail: None,
+                    prompt_mark: None,
+                    prompt_mark_color: gpui::transparent_black(),
                     clip: None,
                 }
             },

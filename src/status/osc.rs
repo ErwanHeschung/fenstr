@@ -64,7 +64,14 @@ pub struct OscScanner {
 
 impl OscScanner {
     /// Feeds PTY output; returns the events it completed (sequences may span calls).
+    #[cfg(test)]
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<ShellEvent> {
+        self.advance_at(bytes).into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// Like `advance`, with where each event's sequence ends in `bytes`: the terminal
+    /// parser can be stopped right there (prompt marks are set at that point).
+    pub fn advance_at(&mut self, bytes: &[u8]) -> Vec<(usize, ShellEvent)> {
         if bytes.is_empty() {
             return Vec::new();
         }
@@ -82,10 +89,21 @@ impl OscScanner {
             return Vec::new();
         };
         let fed = &bytes[start..];
-        self.parser.advance(&mut self.sink, fed);
+        // Fed in pieces cut after each byte that can end an OSC, to know where events end.
+        let mut out = Vec::new();
+        let mut from = 0;
+        for (i, &b) in fed.iter().enumerate() {
+            if matches!(b, BEL | b'\\' | CAN | SUB) {
+                self.parser.advance(&mut self.sink, &fed[from..=i]);
+                from = i + 1;
+                out.extend(self.sink.events.drain(..).map(|e| (start + from, e)));
+            }
+        }
+        self.parser.advance(&mut self.sink, &fed[from..]);
+        out.extend(self.sink.events.drain(..).map(|e| (bytes.len(), e)));
         self.open = still_open(fed, open_before);
         self.held_esc = false;
-        std::mem::take(&mut self.sink.events)
+        out
     }
 }
 
@@ -275,6 +293,16 @@ mod tests {
 
     fn scan(input: &[u8]) -> Vec<ShellEvent> {
         OscScanner::default().advance(input)
+    }
+
+    #[test]
+    fn events_come_with_where_their_sequence_ends() {
+        let input = b"ab\x1b]133;A\x07cd\x1b]133;C\x1b\\ef";
+        let found = OscScanner::default().advance_at(input);
+        let ends: Vec<usize> = found.iter().map(|(end, _)| *end).collect();
+        assert_eq!(ends, [10, 21]);
+        assert_eq!(&input[ends[0]..ends[0] + 2], b"cd");
+        assert_eq!(&input[ends[1]..], b"ef");
     }
 
     #[test]

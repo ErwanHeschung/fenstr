@@ -441,6 +441,22 @@ impl FenstrApp {
         }
     }
 
+    fn copy_last_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.terminals.active() else {
+            return;
+        };
+        let copied = entry.view.update(cx, |view, cx| view.copy_output(cx));
+        let note = match copied {
+            Some(1) => Notification::success("Copied 1 line of output."),
+            Some(n) => Notification::success(format!("Copied {n} lines of output.")),
+            None => Notification::info(
+                "Nothing to copy: the command printed nothing, or the shell doesn't mark \
+                 its prompts (bash, zsh and fish do, with Fenstr's shell integration).",
+            ),
+        };
+        window.push_notification(note, cx);
+    }
+
     fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
         let size = (self.config.font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         if size != self.config.font_size {
@@ -477,6 +493,15 @@ impl FenstrApp {
             Action::FontIncrease => self.change_font_size(1.0, cx),
             Action::FontDecrease => self.change_font_size(-1.0, cx),
             Action::NextNeedingYou => self.show_next_needing_you(window, cx),
+            Action::PreviousPrompt | Action::NextPrompt => {
+                if let Some(entry) = self.terminals.active() {
+                    let back = action == Action::PreviousPrompt;
+                    entry
+                        .view
+                        .update(cx, |view, cx| view.jump_to_prompt(back, cx));
+                }
+            }
+            Action::CopyLastCommandOutput => self.copy_last_output(window, cx),
         }
     }
 
