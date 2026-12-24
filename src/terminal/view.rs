@@ -21,6 +21,7 @@ use super::cursor::{CellPos, CursorAnimator, convex_hull};
 use super::glyphs::{self, Shape};
 use super::keys::{self, KeyInput, KeyModes};
 use super::mouse;
+use super::resize::{Resize, ResizeGate};
 use super::session::{
     CellStyle, CursorKind, GridSize, GridSnapshot, SelectionKind, SessionEvent, TerminalSession,
     ViewportPoint,
@@ -190,6 +191,8 @@ pub struct TerminalView {
     /// thumbnails: their font size differs).
     glyphs: Rc<RefCell<cell_text::GlyphCache>>,
     mini_glyphs: Rc<RefCell<cell_text::GlyphCache>>,
+    /// Holds window sizes back during a drag (see [`crate::terminal::resize`]).
+    resize_gate: Rc<Cell<ResizeGate>>,
     /// The link under the pointer (underlined; ctrl+click opens it).
     hovered_link: Option<crate::terminal::links::Link>,
     /// Ctrl is held: the link is in the accent color, the pointer a hand.
@@ -268,6 +271,7 @@ impl TerminalView {
             search: None,
             glyphs: Rc::default(),
             mini_glyphs: Rc::default(),
+            resize_gate: Rc::default(),
             hovered_link: None,
             link_ctrl: false,
             hover_cell: None,
@@ -798,6 +802,7 @@ impl Render for TerminalView {
             prompt_mark_color.opacity(0.55)
         };
         let glyphs = self.glyphs.clone();
+        let resize_gate = self.resize_gate.clone();
         let link_cells = self
             .hovered_link
             .as_ref()
@@ -805,9 +810,21 @@ impl Render for TerminalView {
             .unwrap_or_default();
         let grid = canvas(
             move |bounds, window, _| {
-                let grid = grid_size(bounds, padding, metrics);
-                session.resize(grid);
                 let now = Instant::now();
+                let wanted = grid_size(bounds, padding, metrics);
+                let mut gate = resize_gate.get();
+                let waiting = match gate.offer(wanted, session.size(), now) {
+                    Resize::Same => false,
+                    Resize::Apply => {
+                        session.resize(wanted);
+                        false
+                    }
+                    Resize::Wait => {
+                        window.request_animation_frame();
+                        true
+                    }
+                };
+                resize_gate.set(gate);
                 let mut anim = scroll_anim.get();
                 let shift = anim.step(now);
                 scroll_anim.set(anim);
@@ -843,12 +860,26 @@ impl Render for TerminalView {
                     cols: snapshot.cols,
                     rows: snapshot.rows,
                 }));
-                let clip = (shift != 0.0).then(|| {
+                let scroll_clip = (shift != 0.0).then(|| {
                     Bounds::new(
                         point(bounds.origin.x, origin.y),
                         size(bounds.size.width, metrics.height * snapshot.rows as f32),
                     )
                 });
+                // While a resize waits, the grid may be larger than the window: it is
+                // cut at the padding, like text that doesn't fit.
+                let text_area = Bounds::from_corners(
+                    origin,
+                    point(
+                        bounds.right() - px(padding.right),
+                        bounds.bottom() - px(padding.bottom),
+                    ),
+                );
+                let clip = match scroll_clip {
+                    Some(c) if waiting => Some(c.intersect(&text_area)),
+                    None if waiting => Some(text_area),
+                    c => c,
+                };
                 Prepared {
                     snapshot,
                     glyphs,

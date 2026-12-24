@@ -85,6 +85,7 @@ src/
     view/cell_text.rs  // glyph cache: each distinct cell text shaped once, painted per cell
     prompts.rs         // prompt marks in the cells: jump between commands, copy output
     search.rs          // find text in the history: matches, current one, count
+    resize.rs          // when a new window size reaches the grid (debounced drags)
     links.rs           // URLs, existing file paths (:line:col), OSC 8 links; how to open
     view/link_hover.rs // hover underline + hint, ctrl+click opens
     view/search_bar.rs // ctrl+shift+f bar at the card's top right
@@ -184,6 +185,16 @@ entry, which is how GNOME (Wayland) finds the icon.
 - **Throughput** is bounded by alacritty_terminal's per-char `Term::input` (~100 MB/s
   on plain text: 50 MB in 0.55 s vs kitty's 0.42 s); colored output is 2.4× faster than
   kitty (0.28 s vs 0.67 s for 30 MB). Going further needs a fork with a bulk ASCII path.
+- **Resizing is debounced** (`terminal/resize.rs`, like kitty's
+  `resize_debounce_time`): a resize reflows the whole history (3–14 ms under the lock
+  with 10 000 lines) and makes the program redraw (SIGWINCH). A lone resize applies at
+  once; during a drag the grid keeps its size, cut at the padding, until the size has
+  been still 60 ms or at most every 250 ms (a 2 s drag: 99 → 9 resizes).
+- **Presentation:** GPUI already uses `Mailbox` on Wayland (no queued frame), `Fifo`
+  on X11.
+- **Where parsing time goes** (50 MB plain text): vte decoding 15 ms,
+  `Term::input` per char 398 ms, glue ~70 ms. A bulk ASCII path needs patched vte +
+  alacritty_terminal (vendored): estimated 0.48 → ~0.15 s.
 - Frame measurements need a visible window: a locked screen or hidden window makes GPUI
   draw at 1 fps.
 - Benchmarks (ignored tests): `PERF_FILE=big.txt cargo test --release perf_ -- --ignored

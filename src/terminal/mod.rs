@@ -5,6 +5,7 @@ pub mod links;
 pub mod mouse;
 pub mod prompts;
 pub mod pty;
+pub mod resize;
 pub mod search;
 pub mod session;
 pub mod view;

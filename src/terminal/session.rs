@@ -237,6 +237,11 @@ impl TerminalSession {
         write_all(&self.proxy.writer, bytes);
     }
 
+    /// The grid's current size.
+    pub fn size(&self) -> GridSize {
+        *lock(&self.proxy.size)
+    }
+
     /// Resizes grid and PTY. No-op if the size is unchanged.
     pub fn resize(&self, size: GridSize) {
         {
