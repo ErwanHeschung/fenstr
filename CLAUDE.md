@@ -82,6 +82,7 @@ src/
     pty.rs             // spawn shell, reader/writer threads, resize, /proc process info
     view.rs            // full-size terminal rendering (grid -> GPUI elements)
     view/miniature.rs  // the same rendering scaled down, for thumbnails
+    view/cell_text.rs  // glyph cache: each distinct cell text shaped once, painted per cell
     prompts.rs         // prompt marks in the cells: jump between commands, copy output
     search.rs          // find text in the history: matches, current one, count
     links.rs           // URLs, existing file paths (:line:col), OSC 8 links; how to open
@@ -157,6 +158,24 @@ entry, which is how GNOME (Wayland) finds the icon.
 - **OSC scanner:** skips chunks without `ESC ]` (otherwise it costs 40% of alacritty's
   parsing on escape-heavy output); a test checks every split of a stream gives the same
   events.
+- **Text is painted per cell, never shaped per row** (`view/cell_text.rs`). Shaping a
+  row costs ~115 µs and GPUI keeps only the previous frame's lines: a full-screen TUI
+  redrawing at 60 fps (1800×1000 window) spent 6–7 ms per frame shaping, 53% of a core
+  on the UI thread. Now each distinct cell text (char + combining marks, bold/italic) is
+  shaped once alone (font fallback, emoji still work) and cached (ASCII: plain array);
+  cells paint their glyphs at grid positions on the primary font's baseline. Same
+  workload: 17% (kitty: 28%). Text and explicit backgrounds are painted **inside
+  `window.paint_layer`**: outside a layer GPUI orders every primitive one by one in a
+  bounds tree, which cost 4× the painting itself (2.6 → 1.1 ms per frame).
+- **Latency** (internal, PTY write → painted, median): Wayland 1.1 ms (GPUI draws at
+  once when no frame is pending); X11 8 ms (GPUI draws on a fixed refresh timer, half a
+  period on average; would need a GPUI patch). Measure with a probe writing to the PTY,
+  not with simulated keys.
+- **Throughput** is bounded by alacritty_terminal's per-char `Term::input` (~100 MB/s
+  on plain text: 50 MB in 0.55 s vs kitty's 0.42 s); colored output is 2.4× faster than
+  kitty (0.28 s vs 0.67 s for 30 MB). Going further needs a fork with a bulk ASCII path.
+- Frame measurements need a visible window: a locked screen or hidden window makes GPUI
+  draw at 1 fps.
 - Benchmarks (ignored tests): `PERF_FILE=big.txt cargo test --release perf_ -- --ignored
   --nocapture` (parsing alone; PTY path). End to end: a script as `shell` in a scratch
   config that times `cat` of big files, compared with kitty in the same session (battery

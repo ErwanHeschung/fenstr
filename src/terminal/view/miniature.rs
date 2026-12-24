@@ -2,14 +2,15 @@
 //! same code as the full view (text, colors, styles, Powerline and box glyphs, cursor,
 //! background image), with every size scaled down to fit.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{Font, IntoElement, Pixels, RenderImage, canvas, div, point};
 
-use super::{
-    CellMetrics, Look, Prepared, TerminalView, hsla, paint_image_layer, paint_layers, shape_rows,
-};
+use super::cell_text::GlyphCache;
+use super::{CellMetrics, Look, Prepared, TerminalView, hsla, paint_image_layer, paint_layers};
 use crate::config::model::ImageLayout;
 use crate::terminal::cursor::CellPos;
 use crate::terminal::session::{CursorKind, GridSnapshot};
@@ -25,6 +26,8 @@ pub struct Miniature {
     image_layout: ImageLayout,
     image_opacity: f32,
     tint: f32,
+    /// The terminal's thumbnail glyph cache (not part of what is drawn).
+    glyphs: Rc<RefCell<GlyphCache>>,
 }
 
 impl PartialEq for Miniature {
@@ -69,6 +72,7 @@ impl Miniature {
             image_layout,
             image_opacity,
             tint,
+            glyphs,
         } = self;
         let grid_width = metrics.width * snapshot.cols as f32;
         let grid_height = metrics.height * snapshot.rows as f32;
@@ -102,22 +106,22 @@ impl Miniature {
             cell.fg = c.text_color;
         }
         let grid = canvas(
-            move |bounds, window, _| {
+            move |bounds, _, _| {
                 let scale = scale_for(bounds);
                 let metrics = CellMetrics {
                     width: metrics.width * scale,
                     height: metrics.height * scale,
                 };
-                let (lines, custom) =
-                    shape_rows(&snapshot, &font, font_size * scale, metrics, window);
+                glyphs
+                    .borrow_mut()
+                    .prepare(&font, font_size * scale, metrics.width);
                 let cursor_pos = snapshot.cursor.map_or_else(CellPos::default, |c| CellPos {
                     col: c.col as f32,
                     row: c.row as f32,
                 });
                 Prepared {
                     snapshot,
-                    lines,
-                    custom,
+                    glyphs,
                     origin: point(bounds.origin.x, bounds.origin.y),
                     metrics,
                     shift: 0.0,
@@ -131,7 +135,7 @@ impl Miniature {
                     clip: None,
                 }
             },
-            |_, prepared, window, cx| paint_layers(prepared, window, cx),
+            |_, prepared, window, _| paint_layers(prepared, window),
         )
         .size_full();
 
@@ -167,6 +171,7 @@ impl TerminalView {
             image_layout,
             image_opacity,
             tint,
+            glyphs: self.mini_glyphs.clone(),
         })
     }
 }

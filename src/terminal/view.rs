@@ -12,18 +12,18 @@ use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, EventEmitter,
     FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, KeyBinding, KeyDownEvent, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, PathBuilder, Pixels,
-    Point, RenderImage, Rgba, ScrollEvent, ShapedLine, Size, StrikethroughStyle, Subscription,
-    Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, font, point, px, quad,
-    size, transparent_black,
+    Point, RenderImage, Rgba, ScrollEvent, Size, Subscription, Task, Window, canvas, div, fill,
+    font, point, px, quad, size, transparent_black,
 };
 
+use self::cell_text::GlyphCache;
 use super::cursor::{CellPos, CursorAnimator, convex_hull};
 use super::glyphs::{self, Shape};
 use super::keys::{self, KeyInput, KeyModes};
 use super::mouse;
 use super::session::{
-    CellStyle, CursorKind, GridSize, GridSnapshot, SelectionKind, SessionEvent, SnapCell,
-    TerminalSession, ViewportPoint,
+    CellStyle, CursorKind, GridSize, GridSnapshot, SelectionKind, SessionEvent, TerminalSession,
+    ViewportPoint,
 };
 use crate::chrome;
 use crate::config::Config;
@@ -32,6 +32,7 @@ use crate::persist::restore::{self, Action};
 use crate::status::osc::ShellEvent;
 use crate::terminal::pty::ProcessInfo;
 
+mod cell_text;
 mod link_hover;
 pub mod miniature;
 mod search_bar;
@@ -185,6 +186,10 @@ pub struct TerminalView {
     /// scroll: the next jump goes on from it, copying takes its command's output.
     shown_prompt: Option<String>,
     search: Option<search_bar::SearchBar>,
+    /// Glyphs of the cells' text, shaped once each (one cache for the view, one for its
+    /// thumbnails: their font size differs).
+    glyphs: Rc<RefCell<cell_text::GlyphCache>>,
+    mini_glyphs: Rc<RefCell<cell_text::GlyphCache>>,
     /// The link under the pointer (underlined; ctrl+click opens it).
     hovered_link: Option<crate::terminal::links::Link>,
     /// Ctrl is held: the link is in the accent color, the pointer a hand.
@@ -261,6 +266,8 @@ impl TerminalView {
             scroll_remainder: 0.0,
             shown_prompt: None,
             search: None,
+            glyphs: Rc::default(),
+            mini_glyphs: Rc::default(),
             hovered_link: None,
             link_ctrl: false,
             hover_cell: None,
@@ -729,9 +736,8 @@ impl Focusable for TerminalView {
 /// Everything computed in prepaint and consumed in paint.
 struct Prepared {
     snapshot: GridSnapshot,
-    lines: Vec<(i32, ShapedLine)>,
-    /// Cells drawn as shapes: screen row, column, character, color.
-    custom: Vec<(i32, usize, char, Rgb)>,
+    /// Glyphs of the cells' text (see [`cell_text`]), prepared for this font and size.
+    glyphs: Rc<RefCell<GlyphCache>>,
     origin: Point<Pixels>,
     metrics: CellMetrics,
     /// Smooth-scroll shift, in rows.
@@ -791,6 +797,7 @@ impl Render for TerminalView {
         } else {
             prompt_mark_color.opacity(0.55)
         };
+        let glyphs = self.glyphs.clone();
         let link_cells = self
             .hovered_link
             .as_ref()
@@ -823,7 +830,9 @@ impl Render for TerminalView {
                     cell.fg = c.text_color;
                 }
 
-                let (lines, custom) = shape_rows(&snapshot, &base_font, font_size, metrics, window);
+                glyphs
+                    .borrow_mut()
+                    .prepare(&base_font, font_size, metrics.width);
                 let origin = point(
                     bounds.origin.x + px(padding.left),
                     bounds.origin.y + px(padding.top),
@@ -842,8 +851,7 @@ impl Render for TerminalView {
                 });
                 Prepared {
                     snapshot,
-                    lines,
-                    custom,
+                    glyphs,
                     origin,
                     metrics,
                     shift,
@@ -865,7 +873,7 @@ impl Render for TerminalView {
                     clip,
                 }
             },
-            |_, prepared, window, cx| paint_grid(prepared, window, cx),
+            |_, prepared, window, _| paint_grid(prepared, window),
         )
         .size_full();
 
@@ -1098,96 +1106,15 @@ fn run_font(base: &Font, style: CellStyle) -> Font {
     f
 }
 
-/// Shapes each non-empty row as one line. `force_width` pins every glyph to the cell grid
-/// (combining marks stay attached), so a row is one shaping call regardless of styles.
-/// Box-drawing and Powerline characters are left out of the text and returned apart.
-#[allow(clippy::type_complexity)]
-fn shape_rows(
-    snapshot: &GridSnapshot,
-    base_font: &Font,
-    font_size: Pixels,
-    metrics: CellMetrics,
-    window: &Window,
-) -> (Vec<(i32, ShapedLine)>, Vec<(i32, usize, char, Rgb)>) {
-    let mut lines = Vec::new();
-    let mut custom = Vec::new();
-    let margin = snapshot.margin as i32;
-    for row in -margin..snapshot.rows as i32 + margin {
-        let Some(cells) = snapshot.row(row) else {
-            continue;
-        };
-        for (col, cell) in cells.iter().enumerate() {
-            if glyphs::is_custom(cell.c) {
-                custom.push((row, col, cell.c, cell.fg));
-            }
-        }
-        let visible = |c: &SnapCell| {
-            (c.c != ' ' && !glyphs::is_custom(c.c))
-                || c.zerowidth.is_some()
-                || c.style.underline
-                || c.style.strikeout
-        };
-        let Some(last) = cells.iter().rposition(visible) else {
-            continue;
-        };
-
-        let mut text = String::with_capacity(last + 1);
-        let mut runs: Vec<TextRun> = Vec::new();
-        let mut run_key: Option<(Rgb, CellStyle)> = None;
-        for cell in &cells[..=last] {
-            let start = text.len();
-            text.push(if glyphs::is_custom(cell.c) {
-                ' '
-            } else {
-                cell.c
-            });
-            if let Some(zw) = &cell.zerowidth {
-                text.extend(zw.iter());
-            }
-            let len = text.len() - start;
-            let key = (cell.fg, cell.style);
-            match runs.last_mut() {
-                Some(run) if run_key == Some(key) => run.len += len,
-                _ => {
-                    let color = hsla(cell.fg);
-                    runs.push(TextRun {
-                        len,
-                        font: run_font(base_font, cell.style),
-                        color,
-                        background_color: None,
-                        underline: cell.style.underline.then_some(UnderlineStyle {
-                            thickness: px(1.0),
-                            color: Some(color),
-                            wavy: false,
-                        }),
-                        strikethrough: cell.style.strikeout.then_some(StrikethroughStyle {
-                            thickness: px(1.0),
-                            color: Some(color),
-                        }),
-                    });
-                    run_key = Some(key);
-                }
-            }
-        }
-        let line =
-            window
-                .text_system()
-                .shape_line(text.into(), font_size, &runs, Some(metrics.width));
-        lines.push((row, line));
-    }
-    (lines, custom)
-}
-
-fn paint_grid(prepared: Prepared, window: &mut Window, cx: &mut App) {
+fn paint_grid(prepared: Prepared, window: &mut Window) {
     let clip = prepared.clip.map(|bounds| ContentMask { bounds });
-    window.with_content_mask(clip, |window| paint_layers(prepared, window, cx));
+    window.with_content_mask(clip, |window| paint_layers(prepared, window));
 }
 
-fn paint_layers(prepared: Prepared, window: &mut Window, cx: &mut App) {
+fn paint_layers(prepared: Prepared, window: &mut Window) {
     let Prepared {
         snapshot,
-        lines,
-        custom,
+        glyphs,
         origin,
         metrics,
         shift,
@@ -1208,24 +1135,28 @@ fn paint_layers(prepared: Prepared, window: &mut Window, cx: &mut App) {
 
     // Explicit backgrounds only, merged into horizontal runs. Default-bg cells paint
     // nothing so the background color and image show through.
-    for row in -margin..snapshot.rows as i32 + margin {
-        let Some(cells) = snapshot.row(row) else {
-            continue;
-        };
-        let mut col = 0;
-        while col < cells.len() {
-            let Some(bg) = cells[col].bg else {
-                col += 1;
+    // One layer: GPUI then orders these quads as a group instead of one by one.
+    window.paint_layer(|window| {
+        for row in -margin..snapshot.rows as i32 + margin {
+            let Some(cells) = snapshot.row(row) else {
                 continue;
             };
-            let start = col;
-            while col < cells.len() && cells[col].bg == Some(bg) {
-                col += 1;
+            let mut col = 0;
+            while col < cells.len() {
+                let Some(bg) = cells[col].bg else {
+                    col += 1;
+                    continue;
+                };
+                let start = col;
+                while col < cells.len() && cells[col].bg == Some(bg) {
+                    col += 1;
+                }
+                let bounds =
+                    Bounds::new(cell_origin(row, start), size(w * (col - start) as f32, h));
+                window.paint_quad(fill(bounds, hsla(bg)));
             }
-            let bounds = Bounds::new(cell_origin(row, start), size(w * (col - start) as f32, h));
-            window.paint_quad(fill(bounds, hsla(bg)));
         }
-    }
+    });
 
     // Search matches: a wash over the cells (text stays readable); the current one
     // stronger, with an outline.
@@ -1303,18 +1234,53 @@ fn paint_layers(prepared: Prepared, window: &mut Window, cx: &mut App) {
         });
     }
 
-    let light = (f32::from(w) / 8.0).round().max(1.0);
-    for (row, col, c, fg) in custom {
-        if let Some(shapes) = glyphs::shapes(c, f32::from(w), f32::from(h), light) {
-            paint_shapes(cell_origin(row, col), &shapes, hsla(fg), window);
+    // Text: box-drawing and Powerline cells as shapes, the rest glyph by glyph.
+    // In one layer, like GPUI's own lines: ordering each glyph alone in the scene
+    // costs ~4x the painting itself.
+    window.paint_layer(|window| {
+        let light = (f32::from(w) / 8.0).round().max(1.0);
+        let mut glyphs = glyphs.borrow_mut();
+        let text_lines = glyphs.lines(h, window);
+        let font_size = glyphs.size();
+        // Converting a color costs more than painting a glyph: once per run of a color.
+        let mut last_fg = (Rgb { r: 0, g: 0, b: 0 }, hsla(Rgb { r: 0, g: 0, b: 0 }));
+        for row in -margin..snapshot.rows as i32 + margin {
+            let Some(cells) = snapshot.row(row) else {
+                continue;
+            };
+            let row_origin = cell_origin(row, 0);
+            for (col, cell) in cells.iter().enumerate() {
+                if cell.c == ' ' && cell.zerowidth.is_none() {
+                    continue;
+                }
+                let at = point(row_origin.x + w * col as f32, row_origin.y);
+                if glyphs::is_custom(cell.c) {
+                    if let Some(shapes) = glyphs::shapes(cell.c, f32::from(w), f32::from(h), light)
+                    {
+                        paint_shapes(at, &shapes, hsla(cell.fg), window);
+                    }
+                    continue;
+                }
+                if last_fg.0 != cell.fg {
+                    last_fg = (cell.fg, hsla(cell.fg));
+                }
+                let color = last_fg.1;
+                let baseline = point(at.x, at.y + text_lines.baseline);
+                for g in glyphs.glyphs(cell, window) {
+                    let origin = baseline + g.offset;
+                    let painted = if g.emoji {
+                        window.paint_emoji(origin, g.font_id, g.id, font_size)
+                    } else {
+                        window.paint_glyph(origin, g.font_id, g.id, font_size, color)
+                    };
+                    if let Err(e) = painted {
+                        tracing::warn!("glyph paint failed: {e:#}");
+                    }
+                }
+            }
+            cell_text::paint_decorations(cells, row_origin, w, text_lines, hsla, window);
         }
-    }
-
-    for (row, line) in lines {
-        if let Err(e) = line.paint(cell_origin(row, 0), h, TextAlign::Left, None, window, cx) {
-            tracing::warn!("text paint failed: {e:#}");
-        }
-    }
+    });
 }
 
 fn paint_polygon(
