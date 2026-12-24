@@ -123,6 +123,48 @@ pub fn init_config_file(paths: &ConfigPaths) -> io::Result<PathBuf> {
     Ok(path.clone())
 }
 
+/// Replaces fenstr.conf with `text` atomically (temp file + rename).
+pub fn write_config_file(paths: &ConfigPaths, text: &str) -> io::Result<()> {
+    let path = &paths.config_file;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(".fenstr.conf.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Sets `key value` in fenstr.conf (for the settings menu). A missing file is created
+/// with the commented defaults first.
+pub fn set_setting(paths: &ConfigPaths, key: &str, value: &str) -> io::Result<()> {
+    let current = match std::fs::read_to_string(&paths.config_file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => DEFAULT_CONF.to_owned(),
+        Err(e) => return Err(e),
+    };
+    write_config_file(paths, &with_setting(&current, key, value))
+}
+
+/// Rewrites the last line setting `key` (the one that wins), or appends one; comments
+/// (`# key value`) are left alone.
+fn with_setting(text: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let line = format!("{key} {value}");
+    match lines
+        .iter()
+        .rposition(|l| l.split_whitespace().next() == Some(key))
+    {
+        Some(i) => lines[i] = line,
+        None => {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            lines.push(String::new());
+            lines.push(line);
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
 /// The configuration a fenstr.conf with this text gives.
 #[cfg(test)]
 pub fn load_text_for_tests(text: &str) -> Config {
@@ -207,6 +249,25 @@ mod tests {
         assert_eq!(messages.len(), 2, "{messages:?}");
         assert!(messages[0].contains(":2:") && messages[0].contains("font_sise"));
         assert!(messages[1].contains(":3:"));
+    }
+
+    #[test]
+    fn set_setting_rewrites_the_winning_line_or_appends() {
+        let text = "# audio_visualizer no\nfont_size 13\naudio_visualizer no\n\n";
+        assert_eq!(
+            with_setting(text, "audio_visualizer", "yes"),
+            "# audio_visualizer no\nfont_size 13\naudio_visualizer yes\n\n"
+        );
+        assert_eq!(
+            with_setting("font_size 13\n\n", "audio_visualizer", "yes"),
+            "font_size 13\n\naudio_visualizer yes\n"
+        );
+        let fresh = with_setting(DEFAULT_CONF, "audio_visualizer", "yes");
+        assert!(fresh.starts_with(DEFAULT_CONF.trim_end()));
+        assert!(load_text_for_tests(&fresh).audio_visualizer);
+        assert!(
+            !load_text_for_tests(&with_setting(&fresh, "audio_visualizer", "no")).audio_visualizer
+        );
     }
 
     #[test]

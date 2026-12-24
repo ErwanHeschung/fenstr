@@ -148,6 +148,9 @@ pub struct Config {
     pub sidebar_width: f32,
     /// Most refreshes per second of a sidebar thumbnail.
     pub thumbnail_fps: u32,
+    /// Bars in the title bar that move with the sound played (opt-in).
+    pub audio_visualizer: bool,
+    pub audio_visualizer_fps: u32,
     pub restore_on_startup: RestoreOnStartup,
     pub restore_auto: Vec<String>,
     /// Ask before closing the window while programs run in it.
@@ -193,6 +196,8 @@ impl Default for Config {
             notify_desktop: true,
             sidebar_width: 220.0,
             thumbnail_fps: 4,
+            audio_visualizer: false,
+            audio_visualizer_fps: 30,
             restore_on_startup: RestoreOnStartup::Ask,
             restore_auto: DEFAULT_RESTORE_AUTO
                 .iter()
@@ -418,6 +423,10 @@ impl Config {
             }
             "sidebar_width" => self.sidebar_width = parse_f32(value, 80.0, 800.0)?,
             "thumbnail_fps" => self.thumbnail_fps = parse_f32(value, 1.0, 60.0)?.round() as u32,
+            "audio_visualizer" => self.audio_visualizer = parse_bool(value)?,
+            "audio_visualizer_fps" => {
+                self.audio_visualizer_fps = parse_f32(value, 5.0, 60.0)?.round() as u32;
+            }
             "map" => self.keymap.add_map(value, kitty_mod)?,
             "clear_all_shortcuts" => {
                 if parse_bool(value)? {

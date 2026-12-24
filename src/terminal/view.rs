@@ -129,6 +129,8 @@ struct Look {
     motion: CursorMotion,
     smooth_scroll: bool,
     copy_on_select: bool,
+    /// The app draws the background under the card (see [`TerminalView::backdrop`]).
+    backdrop_outside: bool,
 }
 
 impl Look {
@@ -145,6 +147,7 @@ impl Look {
             tint: config.background.tint,
             border: config.border.clone(),
             motion: config.cursor_motion,
+            backdrop_outside: config.audio_visualizer,
             smooth_scroll: config.smooth_scroll,
             copy_on_select: config.copy_on_select,
         }
@@ -688,14 +691,7 @@ impl Render for TerminalView {
         let motion = look.motion;
 
         let background = hsla(look.background);
-        // Whole pixels: a fractional border (kitty's `1.2pt`) would look blurry.
-        let border_width = if look.border.width > 0.0 {
-            px(look.border.width.round().max(1.0))
-        } else {
-            px(0.0)
-        };
-        let radius = px(look.border.radius);
-        let inner_radius = (radius - border_width).max(px(0.0));
+        let (border_width, radius) = card_edges(&look);
         // The card's edge: a status that needs attention in full color; otherwise the
         // configured colors, softened, so the edge reads as glass rather than a stroke.
         let border_color = match self.attention {
@@ -704,30 +700,11 @@ impl Render for TerminalView {
             None => hsla(look.border.inactive).opacity(0.6),
         };
         let opaque = look.background_opacity >= 0.99 && self.image.is_none();
-
-        let image_layer = self.image.clone().map(|image| {
-            let layout = look.image_layout;
-            div()
-                .absolute()
-                .inset_0()
-                .opacity(look.image_opacity)
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, (), window, _| {
-                            paint_image_layer(bounds, &image, layout, inner_radius, 1.0, window);
-                        },
-                    )
-                    .size_full(),
-                )
-        });
-        let tint_layer = (self.image.is_some() && look.tint > 0.0).then(|| {
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(inner_radius)
-                .bg(background.opacity(look.tint))
-        });
+        let (image_layer, tint_layer) = if look.backdrop_outside {
+            (None, None)
+        } else {
+            self.image_layers()
+        };
 
         let grid = canvas(
             move |bounds, window, _| {
@@ -829,7 +806,9 @@ impl Render for TerminalView {
                     .relative()
                     .size_full()
                     .rounded(radius)
-                    .bg(background.opacity(look.background_opacity))
+                    .when(!look.backdrop_outside, |d| {
+                        d.bg(background.opacity(look.background_opacity))
+                    })
                     .border(border_width)
                     .border_color(border_color)
                     .shadow(chrome::card_shadow(opaque))
@@ -837,6 +816,74 @@ impl Render for TerminalView {
                     .children(tint_layer)
                     .child(grid),
             )
+    }
+}
+
+/// Border width and corner radius of the terminal card.
+fn card_edges(look: &Look) -> (Pixels, Pixels) {
+    // Whole pixels: a fractional border (kitty's `1.2pt`) would look blurry.
+    let border_width = if look.border.width > 0.0 {
+        px(look.border.width.round().max(1.0))
+    } else {
+        px(0.0)
+    };
+    (border_width, px(look.border.radius))
+}
+
+impl TerminalView {
+    /// Background image and its tint, inside the card's border.
+    fn image_layers(&self) -> (Option<gpui::Div>, Option<gpui::Div>) {
+        let look = &self.look;
+        let (border_width, radius) = card_edges(look);
+        let inner_radius = (radius - border_width).max(px(0.0));
+        let image_layer = self.image.clone().map(|image| {
+            let layout = look.image_layout;
+            div()
+                .absolute()
+                .inset_0()
+                .opacity(look.image_opacity)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            paint_image_layer(bounds, &image, layout, inner_radius, 1.0, window);
+                        },
+                    )
+                    .size_full(),
+                )
+        });
+        let tint_layer = (self.image.is_some() && look.tint > 0.0).then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(inner_radius)
+                .bg(hsla(look.background).opacity(look.tint))
+        });
+        (image_layer, tint_layer)
+    }
+
+    /// The card's background (color, image, tint) for the app to draw under the card,
+    /// so the audio bars can sit between it and the text. Drawing them inside this view
+    /// would redraw the whole terminal at every audio frame (a notified child view
+    /// invalidates its parents); as a sibling, the terminal keeps its cached paint.
+    pub fn backdrop(&self) -> gpui::Div {
+        let (border_width, radius) = card_edges(&self.look);
+        let (image, tint) = self.image_layers();
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(radius)
+            .border(border_width)
+            .border_color(gpui::transparent_black())
+            .bg(hsla(self.look.background).opacity(self.look.background_opacity))
+            .children(image)
+            .children(tint)
+    }
+
+    /// Where the audio bars go: inside the border, clear of the rounded corners.
+    pub fn bars_inset(&self) -> (Pixels, Pixels) {
+        let (border_width, radius) = card_edges(&self.look);
+        (border_width, radius.max(border_width))
     }
 }
 

@@ -1479,6 +1479,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui_platform",
  "image",
+ "libc",
  "notify",
  "portable-pty",
  "serde",

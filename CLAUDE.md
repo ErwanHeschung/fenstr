@@ -103,6 +103,12 @@ src/
     kitty_import.rs    // one-time copy of kitty.conf's appearance into fenstr.conf
     theme.rs           // colors, kitty theme loading
     model.rs           // typed Config struct with defaults
+  audio/               // opt-in visualizer behind the text (not in the original milestones)
+    capture.rs         // pw-record subprocess + reader thread (no GPUI types)
+    spectrum.rs        // two FFTs (4096 bass, 2048 rest) -> log-spaced band loudness
+    meter.rs           // autosens, gravity, memory, monstercat smoothing -> 0..1
+    eval.rs            // ignored test: old vs new on a sound file, images + numbers
+    visualizer.rs      // GPUI view drawing the bars
   sidebar/
     mod.rs             // sidebar view, thumbnails list, + button
     thumbnail.rs       // Thumbnail entity: throttled refresh + canvas paint
@@ -386,6 +392,8 @@ starship_config           auto         # auto | builtin | user | /path/to/starsh
 sidebar_width             220
 thumbnail_fps             4
 notify_desktop            yes
+audio_visualizer          no           # opt-in, also in the settings menu
+audio_visualizer_fps      30
 
 # keys (only Fenstr actions)
 map ctrl+shift+t          new_terminal
@@ -412,7 +420,33 @@ map ctrl+minus            font_decrease
   the import.
 - Settings are reachable from the title bar (⚙): edit the settings file (created with
   the commented defaults if missing, opened with `xdg-open`; hot reload applies it),
-  import kitty settings.
+  toggle the audio visualizer (rewrites its line in `fenstr.conf`), import kitty
+  settings.
+- **Audio visualizer** (opt-in, added after M8 at the user's request): faint bars behind
+  the terminal text that follow the sound the computer plays. `pw-record` (ships with
+  PipeWire) records the default output's monitor as a *passive* stream, so it never
+  keeps the output awake. When nothing plays PipeWire stops sending at once (no
+  trailing silence): the capture thread waits with `poll` and makes the bars fall
+  itself. It does the FFT and the bar motion and only sends frames while a bar moves;
+  the view has no timer. The recorder gets `PR_SET_PDEATHSIG` (GPUI quits without
+  dropping entities, and a silent recorder never sees the closed pipe).
+  Layering: with it on, the app draws the card's background (color, image, tint, from
+  `TerminalView::backdrop`), then the bars, then the terminal view with a transparent
+  card. The bars are a *sibling* view: a notified child would invalidate the cached
+  terminal and reshape it at every audio frame. Measured at 30 fps: ~6% CPU while
+  sound plays (+ ~1% for pw-record), 0% when silent.
+  The analysis follows cava's (cavacore.c): mean magnitude per log-spaced band,
+  weighted by `f^0.85`, a longer FFT for the bass; sensitivity that adapts to the
+  volume (drops on overshoot, creeps up otherwise, never on silence or hiss);
+  accelerating fall; a short memory; monstercat smoothing across bars. All in seconds,
+  so the frame rate doesn't change the look. Compared with the first version (fixed
+  dB range, loudest bin): a quiet song looks like a loud one, the spectrum has a
+  shape instead of a flat wall (`src/audio/eval.rs`).
+  **Reactivity beats smoothness:** with cava's sizes (8192 bass FFT, 45 ms memory,
+  0.55 s fall, strong monstercat) bars lagged a kick by 133 ms and took 0.6 s to fall:
+  "not going with the music". Now 4096/2048 FFTs, 25 ms memory, 0.3 s fall, mild
+  monstercat: up in 33–67 ms, down in 0.3 s (`audio_reaction` ignored test). Bars
+  have a brighter 2 px top edge: it's the part that moves.
 - kitty theme files (`foreground`, `background`, `color0-15`, `cursor`, `selection_*`)
   must load unchanged via `include`.
 

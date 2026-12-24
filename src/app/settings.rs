@@ -147,6 +147,7 @@ impl FenstrApp {
     pub(super) fn settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let has_kitty = self.paths.as_ref().is_some_and(|p| p.kitty_file.exists());
+        let visualizer_on = self.config.audio_visualizer;
         Button::new("settings")
             .icon(IconName::Settings)
             .ghost()
@@ -154,13 +155,24 @@ impl FenstrApp {
             .tooltip("Settings")
             .dropdown_menu(move |menu, _, _| {
                 let edit = this.clone();
-                let menu = menu.item(
-                    PopupMenuItem::new("Edit settings file")
-                        .icon(IconName::File)
-                        .on_click(move |_, window, cx| {
-                            let _ = edit.update(cx, |this, cx| this.edit_settings(window, cx));
-                        }),
-                );
+                let toggle = this.clone();
+                let menu = menu
+                    .item(
+                        PopupMenuItem::new("Edit settings file")
+                            .icon(IconName::File)
+                            .on_click(move |_, window, cx| {
+                                let _ = edit.update(cx, |this, cx| this.edit_settings(window, cx));
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Audio visualizer")
+                            .checked(visualizer_on)
+                            .on_click(move |_, window, cx| {
+                                let _ = toggle
+                                    .update(cx, |this, cx| this.toggle_visualizer(window, cx));
+                            }),
+                    );
                 if !has_kitty {
                     return menu;
                 }

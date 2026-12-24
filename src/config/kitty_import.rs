@@ -192,12 +192,7 @@ pub fn write(paths: &ConfigPaths, import: &KittyImport) -> io::Result<PathBuf> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let text = merge(current.as_deref(), import);
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(".fenstr.conf.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)?;
+    super::load::write_config_file(paths, &merge(current.as_deref(), import))?;
     let _ = remove_declined();
     Ok(path.clone())
 }

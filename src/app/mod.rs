@@ -1,5 +1,6 @@
 //! Root view: client-side title bar, sidebar (≥ 2 terminals) and the active terminal.
 
+mod audio;
 mod background;
 mod notify;
 mod persist;
@@ -228,6 +229,10 @@ pub struct FenstrApp {
     _persist_task: Task<()>,
     /// Closing was confirmed (or needs no confirmation): don't ask again.
     closing: bool,
+    /// Title bar bars (`audio_visualizer yes`).
+    visualizer: Option<Entity<crate::audio::visualizer::Visualizer>>,
+    /// Starting it failed (reported once).
+    visualizer_failed: bool,
 }
 
 /// Everything prepared before the window opens.
@@ -330,6 +335,8 @@ impl FenstrApp {
             saver: persist::Saver::new(),
             _persist_task: persist::spawn_loop(cx),
             closing: false,
+            visualizer: None,
+            visualizer_failed: false,
         };
         chrome::apply_theme(&this.config, &this.chrome, cx);
         this.watch(&files);
@@ -339,6 +346,7 @@ impl FenstrApp {
         // exists once the window is built: report startup problems after the first frame.
         cx.on_next_frame(window, move |this, window, cx| {
             this.report_warnings(&warnings, window, cx);
+            this.sync_visualizer(window, cx);
         });
         this.focus_active(window, cx);
         this.sync_window_title(window);
@@ -408,6 +416,7 @@ impl FenstrApp {
         self.apply_window_look(window, cx);
         self.watch(&loaded.files);
         self.report_warnings(&loaded.warnings, window, cx);
+        self.sync_visualizer(window, cx);
         cx.notify();
     }
 
@@ -974,9 +983,19 @@ impl Render for FenstrApp {
                     // bar) reuses the terminal's last paint instead of re-shaping it.
                     // It still redraws when notified (output, cursor, attention) and on
                     // focus or size changes (those refresh the whole window).
-                    .child(div().flex_1().min_w_0().h_full().children(
-                        active_view.map(|v| v.cached(gpui::StyleRefinement::default().size_full())),
-                    )),
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .children(self.audio_layers(active_view.as_ref(), cx))
+                            .children(
+                                active_view.map(|v| {
+                                    v.cached(gpui::StyleRefinement::default().size_full())
+                                }),
+                            ),
+                    ),
             )
     }
 }
