@@ -333,7 +333,7 @@ The real rendering, scaled down: the live screen goes through the view's own sha
 paint code (text, styles, custom glyphs, cursor, background image + tint), with cell size,
 font size and image size multiplied by the fit scale. Keeps the terminal's aspect ratio.
 (A colored-blocks version was tried first and looked too cheap.) Refreshes when its terminal gets output, at
-most `thumbnail_fps` (default 10) times a second, and not at all while the sidebar is
+most `thumbnail_fps` (default 4: each refresh redraws the window, ~2–3 ms of CPU) times a second, and not at all while the sidebar is
 hidden. Always shows the live screen, even if that terminal's view is scrolled back.
 
 ---
@@ -384,7 +384,7 @@ restore_auto              npm run dev; pnpm dev; vite; docker compose up; tail -
 use_starship              yes
 starship_config           auto         # auto | builtin | user | /path/to/starship.toml
 sidebar_width             220
-thumbnail_fps             10
+thumbnail_fps             4
 notify_desktop            yes
 
 # keys (only Fenstr actions)

@@ -192,7 +192,7 @@ impl Default for Config {
             },
             notify_desktop: true,
             sidebar_width: 220.0,
-            thumbnail_fps: 10,
+            thumbnail_fps: 4,
             restore_on_startup: RestoreOnStartup::Ask,
             restore_auto: DEFAULT_RESTORE_AUTO
                 .iter()
