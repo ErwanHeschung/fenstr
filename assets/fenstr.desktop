@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Fenstr
+GenericName=Terminal
+Comment=Lightweight GPU terminal with live previews of every terminal
+Exec=fenstr
+Icon=fenstr
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cmd;terminal;
+StartupNotify=true
+StartupWMClass=fenstr

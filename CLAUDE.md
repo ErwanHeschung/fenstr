@@ -117,7 +117,18 @@ assets/
   fonts/               // bundled JetBrainsMono Nerd Font Mono (+ OFL.txt)
   starship.toml        // embedded default prompt config
   default.conf         // embedded full default config (theme, font, padding, borders)
+  fenstr.desktop       // desktop entry (Exec rewritten by the installer)
+  logo/                // fenstr.svg (app icon), fenstr-small.svg (solid, <= 32 px),
+                       // fenstr-symbol.svg (no background), png/fenstr-<size>.png
+scripts/
+  install.sh           // per-user install (~/.local/bin + desktop entry + icons), --uninstall
 ```
+
+**Logo:** two glassy terminal cards, the front one with `>_` (Catppuccin blue → mauve →
+pink), on a dark rounded square like GNOME icons; the front card is opaque so depth reads
+at small sizes. Below 32 px a solid variant is used (outlines vanish). PNGs are rendered
+from the SVGs with headless Chrome; the window's `app_id` `fenstr` matches the desktop
+entry, which is how GNOME (Wayland) finds the icon.
 
 ### Threading
 - One PTY reader thread per session pushes bytes into `alacritty_terminal::Term`
